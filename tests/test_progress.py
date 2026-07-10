@@ -190,5 +190,81 @@ class MultiRootSearchTests(unittest.TestCase):
         self.assertNotIn("beta_reprime.txt", names)
 
 
+class LiveStreamCoverageTests(unittest.TestCase):
+    """The live ``on_match`` stream must obey the same AND coverage as ranking.
+
+    A multi-word query (or one with a broad extra token like a single letter)
+    must not flood the live view with files that satisfy only one term and are
+    then dropped from the ranked results.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write(self, name: str, text: str = "x") -> None:
+        (self.root / name).write_text(text, encoding="utf-8")
+
+    def test_partial_single_term_hits_are_not_streamed(self) -> None:
+        self._write("alpha_beta.txt")   # covers both terms
+        self._write("alpha_gamma.txt")  # covers only "alpha"
+        self._write("delta_beta.txt")   # covers only "beta"
+
+        streamed: list = []
+        final = run_search(
+            parse_query("alpha beta"),
+            root=self.root,
+            content=False,
+            show_progress=False,
+            on_match=lambda batch: streamed.extend(batch),
+        )
+        streamed_names = {m.path.name for m in streamed}
+        final_names = {m.path.name for m in final}
+        self.assertEqual(streamed_names, {"alpha_beta.txt"})
+        self.assertEqual(final_names, {"alpha_beta.txt"})
+
+    def test_single_letter_term_does_not_flood_live_view(self) -> None:
+        # Reproduces the reported "39-0097-5QTP Issue G" flood: the lone letter
+        # "g" matches many names, but only the file covering every term survives.
+        self._write("39-0097-5QTP Issue G Report.pdf")
+        self._write("Program Management.lnk")   # has "g" only
+        self._write("Weekly Leads Meeting.pptx")  # has "g" only
+
+        streamed: list = []
+        run_search(
+            parse_query("39-0097-5QTP Issue G"),
+            root=self.root,
+            content=False,
+            show_progress=False,
+            on_match=lambda batch: streamed.extend(batch),
+        )
+        self.assertEqual(
+            {m.path.name for m in streamed}, {"39-0097-5QTP Issue G Report.pdf"}
+        )
+
+    def test_coverage_across_filename_and_content_streams_once(self) -> None:
+        # "reprime" is only in the name, "pump" only in the content: the file is
+        # streamed exactly once, after content reading completes its coverage.
+        self._write("reprime_report.txt", "the pump runs here")
+        self._write("reprime_only.txt", "nothing relevant")   # only "reprime"
+        self._write("pump_notes.txt", "the pump runs here")   # only "pump"
+
+        streamed: list = []
+        final = run_search(
+            parse_query("reprime pump"),
+            root=self.root,
+            content=True,
+            show_progress=False,
+            on_match=lambda batch: streamed.extend(batch),
+        )
+        streamed_names = [m.path.name for m in streamed]
+        self.assertEqual(streamed_names.count("reprime_report.txt"), 1)
+        self.assertEqual(set(streamed_names), {"reprime_report.txt"})
+        self.assertEqual({m.path.name for m in final}, {"reprime_report.txt"})
+
+
 if __name__ == "__main__":
     unittest.main()

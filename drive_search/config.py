@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Final
 
 # --- Logging ---------------------------------------------------------------
@@ -171,6 +172,67 @@ def extensions_for_categories(
     for name in categories:
         extensions |= FILE_TYPE_CATEGORIES.get(name, frozenset())
     return frozenset(extensions) or None
+
+# --- Match strictness (partial identifier matching) ------------------------
+# The filename matcher has a "longest-prefix" fallback: when a full engineering
+# identifier is absent, it can still surface a file/folder whose name contains
+# the leading *part* of the term the search extends (searching ``ID285TH1``
+# still flags an existing ``ID285``). How much of the term must be present for
+# such a partial match to qualify is the "strictness" of the search. Each level
+# sets a minimum number of compact identifier characters AND a minimum fraction
+# of the compact term; a partial match must clear both. ``Exact`` turns the
+# fallback off entirely, so only whole terms match.
+
+
+@dataclass(frozen=True)
+class MatchStrictness:
+    """A named search-strictness level.
+
+    ``whole_word`` (the strictest ``Exact`` level) requires every search term to
+    match a *complete* word in the name or path, so ``G`` matches a standalone
+    ``G`` but not the ``g`` inside ``meeting``. The looser levels match terms as
+    substrings anywhere and additionally allow a *partial* engineering-identifier
+    prefix (``min_prefix_chars`` / ``min_prefix_ratio``) when the full term is
+    absent; ``allow_partial=False`` turns that prefix fallback off.
+    """
+
+    label: str
+    description: str
+    min_prefix_chars: int
+    min_prefix_ratio: float
+    allow_partial: bool = True
+    whole_word: bool = False
+
+
+#: Ordered strictest-first for display in the GUI. ``Balanced`` reproduces the
+#: original hard-coded behaviour (>= 8 compact chars and >= 75% of the term).
+MATCH_STRICTNESS_LEVELS: Final[tuple[MatchStrictness, ...]] = (
+    MatchStrictness(
+        "Exact",
+        "Whole words only, exactly as typed",
+        0,
+        1.0,
+        allow_partial=False,
+        whole_word=True,
+    ),
+    MatchStrictness("Strict", "Match at least 90% (min 10 characters)", 10, 0.90),
+    MatchStrictness("Balanced", "Match at least 75% (min 8 characters)", 8, 0.75),
+    MatchStrictness("Relaxed", "Match at least 60% (min 5 characters)", 5, 0.60),
+)
+
+#: The level applied when the user makes no explicit choice.
+DEFAULT_MATCH_STRICTNESS: Final = "Balanced"
+
+_STRICTNESS_BY_LABEL: Final[dict[str, MatchStrictness]] = {
+    level.label: level for level in MATCH_STRICTNESS_LEVELS
+}
+
+
+def strictness_by_label(label: str | None) -> MatchStrictness:
+    """Return the named strictness level, or the default for an unknown label."""
+    if label and label in _STRICTNESS_BY_LABEL:
+        return _STRICTNESS_BY_LABEL[label]
+    return _STRICTNESS_BY_LABEL[DEFAULT_MATCH_STRICTNESS]
 
 # --- Scoring weights -------------------------------------------------------
 SCORE_FILENAME_EXACT: Final = 100.0

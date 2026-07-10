@@ -11,6 +11,7 @@ from drive_search.config import (
     SCORE_FILENAME_EXACT,
     SCORE_FILENAME_PARTIAL,
     SCORE_PATH_PARTIAL,
+    strictness_by_label,
 )
 from drive_search.matchers.base import contains
 from drive_search.matchers.filename import FilenameMatcher
@@ -233,6 +234,110 @@ class FilenameMatcherTests(unittest.TestCase):
         )
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0].match_type, "filename")
+
+
+class StrictnessTests(unittest.TestCase):
+    """The user-selectable search strictness tunes the prefix fallback."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _entry(self, name: str) -> FileEntry:
+        path = self.dir / name
+        path.write_text("content", encoding="utf-8")
+        return FileEntry.from_path(path)
+
+    def test_exact_disables_partial_prefix_fallback(self) -> None:
+        entry = self._entry("ID285TH1.txt")
+        query = parse_query("ID285TH12")
+        # Balanced (default) surfaces the shorter existing prefix...
+        self.assertTrue(FilenameMatcher().search(entry, query))
+        # ...but Exact requires the whole term, so nothing matches.
+        exact = FilenameMatcher(strictness_by_label("Exact"))
+        self.assertEqual(exact.search(entry, query), [])
+
+    def test_exact_still_matches_whole_terms(self) -> None:
+        exact = FilenameMatcher(strictness_by_label("Exact"))
+        match = exact.search(self._entry("reprime.txt"), parse_query("reprime"))
+        self.assertTrue(match)
+        self.assertEqual(match[0].score, SCORE_FILENAME_EXACT)
+
+    def test_strict_rejects_a_prefix_balanced_accepts(self) -> None:
+        # "39-0097-5Q" is 8/10 compact chars (80%): Balanced accepts, Strict
+        # (>= 10 chars / 90%) does not.
+        entry = self._entry("39-0097-5Q candidate.pdf")
+        query = parse_query("39-0097-5QTP")
+        self.assertTrue(FilenameMatcher().search(entry, query))
+        strict = FilenameMatcher(strictness_by_label("Strict"))
+        self.assertEqual(strict.search(entry, query), [])
+
+    def test_relaxed_accepts_a_prefix_balanced_rejects(self) -> None:
+        # "ABCD1" is only 5/8 compact chars (62.5%): below Balanced's 8-char
+        # floor, but within Relaxed's (>= 5 chars / 60%).
+        entry = self._entry("ABCD1.txt")
+        query = parse_query("ABCD1234")
+        self.assertEqual(FilenameMatcher().search(entry, query), [])
+        relaxed = FilenameMatcher(strictness_by_label("Relaxed")).search(entry, query)
+        self.assertTrue(relaxed)
+        self.assertEqual(relaxed[0].location, "name ~ ABCD1")
+        self.assertAlmostEqual(relaxed[0].score, SCORE_FILENAME_PARTIAL * 5 / 8)
+
+    def test_unknown_label_falls_back_to_default(self) -> None:
+        entry = self._entry("ID285TH1.txt")
+        query = parse_query("ID285TH12")
+        default = FilenameMatcher().search(entry, query)
+        fallback = FilenameMatcher(strictness_by_label("nonsense")).search(entry, query)
+        self.assertEqual(len(default), len(fallback))
+        self.assertTrue(fallback)
+
+    def test_exact_matches_whole_word_not_substring(self) -> None:
+        # A lone "G" must match a standalone "G", not the "g" inside a word.
+        exact = FilenameMatcher(strictness_by_label("Exact"))
+        self.assertTrue(exact.search(self._entry("Report Issue G.pdf"), parse_query("G")))
+        self.assertEqual(exact.search(self._entry("OJ PQ Rig.pdf"), parse_query("G")), [])
+        self.assertEqual(
+            exact.search(self._entry("meeting notes.pdf"), parse_query("G")), []
+        )
+
+    def test_balanced_still_matches_substring_inside_word(self) -> None:
+        # Contrast with Exact: the default level matches "G" inside "Rig".
+        self.assertTrue(
+            FilenameMatcher().search(self._entry("OJ PQ Rig.pdf"), parse_query("G"))
+        )
+
+    def test_exact_keeps_identifier_separator_insensitivity(self) -> None:
+        # Whole-word Exact is still separator-insensitive for part numbers.
+        exact = FilenameMatcher(strictness_by_label("Exact"))
+        self.assertTrue(
+            exact.search(self._entry("39 0097 5QTP.pdf"), parse_query("39-0097-5QTP"))
+        )
+        self.assertTrue(
+            exact.search(self._entry("3900975QTP.pdf"), parse_query("39-0097-5QTP"))
+        )
+
+    def test_exact_rejects_identifier_inside_longer_token(self) -> None:
+        # A part number embedded in a longer alphanumeric run is not a whole word.
+        exact = FilenameMatcher(strictness_by_label("Exact"))
+        self.assertEqual(
+            exact.search(self._entry("X39-0097-5QTPZ.pdf"), parse_query("39-0097-5QTP")),
+            [],
+        )
+
+    def test_exact_matches_whole_word_in_parent_folder(self) -> None:
+        folder = self.dir / "Issue G"
+        folder.mkdir()
+        path = folder / "report.pdf"
+        path.write_text("x", encoding="utf-8")
+        match = FilenameMatcher(strictness_by_label("Exact")).search(
+            FileEntry.from_path(path), parse_query("G")
+        )
+        self.assertTrue(match)
+        self.assertEqual(match[0].match_type, "folder")
+        self.assertEqual(match[0].location, "Issue G")
 
 
 class FileEntryTests(unittest.TestCase):

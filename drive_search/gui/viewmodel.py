@@ -10,7 +10,12 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..config import LOGGER_NAME, extensions_for_categories
+from ..config import (
+    DEFAULT_MATCH_STRICTNESS,
+    LOGGER_NAME,
+    extensions_for_categories,
+    strictness_by_label,
+)
 from ..main import CancelCallback, MatchCallback, ProgressCallback, run_search
 from ..models import Match, parse_queries
 from ..paths import is_directory, path_exists
@@ -32,6 +37,9 @@ class SearchRequest:
     #: Explicitly chosen extensions (e.g. ``".pdf"``); combined with any
     #: ``file_types`` above. Empty means no extension restriction from here.
     file_extensions: list[str] = field(default_factory=list)
+    #: Name of the match-strictness level (see ``MATCH_STRICTNESS_LEVELS``); how
+    #: much of an engineering identifier must be present for a partial match.
+    strictness: str = DEFAULT_MATCH_STRICTNESS
     #: Maximum results kept after ranking (per query); 0 or less means unlimited.
     top: int = 1000
 
@@ -92,6 +100,7 @@ class SearchViewModel:
                 on_progress=on_progress,
                 should_cancel=should_cancel,
                 on_match=on_match,
+                strictness=strictness_by_label(request.strictness),
             )
         except Exception:  # noqa: BLE001 - show a friendly message, log the detail
             logger.exception("Search failed for %s", roots)

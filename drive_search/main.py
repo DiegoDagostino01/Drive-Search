@@ -20,6 +20,7 @@ from .config import (
     DEFAULT_SCAN_WORKERS,
     DEFAULT_WORKERS,
     LOGGER_NAME,
+    MatchStrictness,
 )
 from .matchers import FilenameMatcher, matcher_for
 from .models import FileEntry, Match, SearchProgress, SearchQuery
@@ -34,6 +35,55 @@ ProgressCallback = Callable[[SearchProgress], None]
 CancelCallback = Callable[[], bool]
 #: Called with newly found matches (unranked) as they are discovered.
 MatchCallback = Callable[[list[Match]], None]
+
+
+def _make_live_stream(
+    queries: Sequence[SearchQuery], on_match: MatchCallback | None
+) -> Callable[[list[Match]], None]:
+    """Build a live-results callback that respects AND coverage.
+
+    The live results a UI shows *while* a search runs must obey the same AND
+    semantics as the final ranked output: a file is surfaced only once every
+    needle of some query is covered, not on the first single-term hit. Without
+    this, a broad extra term -- an over-general word, or a single letter like
+    ``"G"`` in ``39-0097-5QTP Issue G`` -- floods the live view with files that
+    are then dropped from the ranked results (and can fill a UI's live-row cap
+    before the real match is even found). Coverage is accumulated per
+    ``(query, path)`` across the filename and content phases, and each file is
+    forwarded to ``on_match`` at most once, represented by the match that
+    completed its coverage.
+    """
+    if on_match is None:
+        return lambda found: None
+
+    required = {query.raw: frozenset(query.needles) for query in queries}
+    covered: dict[tuple[str, Path], set[str]] = {}
+    emitted: set[tuple[str, Path]] = set()
+
+    def stream(found: list[Match]) -> None:
+        if not found:
+            return
+        newly: list[Match] = []
+        for match in found:
+            key = (match.query, match.path)
+            if key in emitted:
+                continue
+            needles = required.get(match.query)
+            if not needles:  # no needles to satisfy: forward as-is
+                emitted.add(key)
+                newly.append(match)
+                continue
+            seen = covered.setdefault(key, set())
+            if match.needle:
+                seen.add(match.needle)
+            if needles.issubset(seen):
+                emitted.add(key)
+                covered.pop(key, None)  # fully covered; stop tracking to free memory
+                newly.append(match)
+        if newly:
+            on_match(newly)
+
+    return stream
 
 
 def run_search(
@@ -54,6 +104,7 @@ def run_search(
     should_cancel: CancelCallback | None = None,
     on_match: MatchCallback | None = None,
     queries: Sequence[SearchQuery] | None = None,
+    strictness: MatchStrictness | None = None,
 ) -> list[Match]:
     """Run the full pipeline over one or more roots and return ranked results.
 
@@ -87,6 +138,11 @@ def run_search(
     If ``should_cancel`` is given it is polled once per file; when it returns
     ``True`` the search stops early and returns the results gathered so far
     (any already-running content reads are allowed to finish).
+
+    ``strictness`` controls how much of an engineering identifier must be present
+    for a *partial* filename/folder match to qualify (see
+    :class:`~drive_search.config.MatchStrictness`); ``None`` keeps the default
+    ``Balanced`` behaviour.
     """
     query_list: list[SearchQuery] = (
         list(queries)
@@ -98,8 +154,9 @@ def run_search(
     search_roots = (
         list(roots) if roots is not None else ([root] if root is not None else [])
     )
-    filename_matcher = FilenameMatcher()
+    filename_matcher = FilenameMatcher(strictness)
     matches: list[Match] = []
+    stream_match = _make_live_stream(query_list, on_match)
     files = _iter_all_files(
         search_roots,
         max_size_bytes=max_size_bytes,
@@ -115,8 +172,7 @@ def run_search(
             try:
                 found = filename_matcher.search_all(entry, query_list)
                 matches.extend(found)
-                if found and on_match is not None:
-                    on_match(found)
+                stream_match(found)
             except Exception as exc:  # noqa: BLE001 - one bad file must not abort the scan
                 logger.warning("Skipping %s: %s", entry.path, exc)
             scanned += 1
@@ -141,8 +197,7 @@ def run_search(
             try:
                 found = filename_matcher.search_all(entry, query_list)
                 matches.extend(found)
-                if found and on_match is not None:
-                    on_match(found)
+                stream_match(found)
                 if (
                     entry.size_bytes <= max_content_bytes
                     and matcher_for(entry.path) is not None
@@ -181,8 +236,7 @@ def run_search(
             try:
                 found = future.result()
                 matches.extend(found)
-                if found and on_match is not None:
-                    on_match(found)
+                stream_match(found)
             except Exception as exc:  # noqa: BLE001 - matchers already guard; stay safe
                 logger.warning("Content match failed for %s: %s", path, exc)
             completed += 1

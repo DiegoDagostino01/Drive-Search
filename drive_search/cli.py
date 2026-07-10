@@ -7,7 +7,14 @@ import multiprocessing
 import sys
 from pathlib import Path
 
-from .config import DEFAULT_SCAN_WORKERS, DEFAULT_WORKERS, LOGGER_NAME
+from .config import (
+    DEFAULT_MATCH_STRICTNESS,
+    DEFAULT_SCAN_WORKERS,
+    DEFAULT_WORKERS,
+    LOGGER_NAME,
+    MATCH_STRICTNESS_LEVELS,
+    strictness_by_label,
+)
 from .exporter import print_console, to_csv, to_excel
 from .main import run_search
 from .models import parse_query
@@ -49,6 +56,16 @@ def _build_parser() -> argparse.ArgumentParser:
         "--case-sensitive",
         action="store_true",
         help="Make matching case-sensitive (default: insensitive).",
+    )
+    parser.add_argument(
+        "--strictness",
+        choices=[level.label for level in MATCH_STRICTNESS_LEVELS],
+        default=DEFAULT_MATCH_STRICTNESS,
+        help=(
+            "How strictly search terms must match: Exact (whole words only, as "
+            "typed), Strict, Balanced (default), or Relaxed (partial part "
+            "numbers down to 60%% / 5 characters)."
+        ),
     )
     parser.add_argument(
         "--max-size",
@@ -172,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
         scan_workers=scan_workers,
         processes=processes,
         top=top,
+        strictness=strictness_by_label(args.strictness),
     )
 
     print_console(results)

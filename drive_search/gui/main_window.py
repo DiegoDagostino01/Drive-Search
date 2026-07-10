@@ -9,6 +9,7 @@ from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -29,9 +30,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import FILE_TYPE_CATEGORIES
+from ..config import (
+    DEFAULT_MATCH_STRICTNESS,
+    FILE_TYPE_CATEGORIES,
+    MATCH_STRICTNESS_LEVELS,
+)
 from ..models import Match, SearchProgress
 from ..power import KEEP_AWAKE
+from .help_dialog import HelpDialog
 from .viewmodel import (
     SearchOutcome,
     SearchRequest,
@@ -108,6 +114,11 @@ class MainWindow(QMainWindow):
         folder_row = QHBoxLayout()
         folder_row.addWidget(QLabel("Folders:"))
         folder_row.addStretch(1)
+        self.help_button = QPushButton("Help")
+        self.help_button.setToolTip("Show a short guide to how Drive Search works.")
+        self.help_button.clicked.connect(self._on_help)
+        folder_row.addWidget(self.help_button)
+        folder_row.addSpacing(16)
         self.new_window_button = QPushButton("New search window")
         self.new_window_button.setToolTip(
             "Open another search window to run a second search at the same "
@@ -160,6 +171,9 @@ class MainWindow(QMainWindow):
         self.case_check = QCheckBox("Case sensitive")
         options_row.addWidget(self.content_check)
         options_row.addWidget(self.case_check)
+        self._build_strictness_control()
+        options_row.addWidget(self.strictness_label)
+        options_row.addWidget(self.strictness_combo)
         self._build_file_type_control()
         options_row.addWidget(self.file_type_button)
         options_row.addStretch(1)
@@ -207,6 +221,40 @@ class MainWindow(QMainWindow):
 
         self.status_label = QLabel("Add folders and enter a search term to begin.")
         layout.addWidget(self.status_label)
+
+    def _build_strictness_control(self) -> None:
+        """Build the "Match" (search strictness) dropdown.
+
+        It controls how much of an engineering identifier must be present before
+        a *partial* filename/folder match is surfaced — from “Exact” (whole
+        terms only) to “Relaxed” (as little as 60% / 5 characters).
+        """
+        self.strictness_label = QLabel("Match:")
+        self.strictness_combo = QComboBox()
+        for level in MATCH_STRICTNESS_LEVELS:
+            self.strictness_combo.addItem(level.label, level.label)
+            self.strictness_combo.setItemData(
+                self.strictness_combo.count() - 1,
+                level.description,
+                Qt.ItemDataRole.ToolTipRole,
+            )
+        default_index = self.strictness_combo.findData(DEFAULT_MATCH_STRICTNESS)
+        if default_index >= 0:
+            self.strictness_combo.setCurrentIndex(default_index)
+        tip = (
+            "How strict matches must be. \u201cExact\u201d matches only whole "
+            "words exactly as typed (so \u201cG\u201d matches a standalone "
+            "\u201cG\u201d, not the \u201cg\u201d inside \u201cmeeting\u201d); "
+            "looser levels match anywhere in a name and can surface the leading "
+            "part of a longer part number you searched for."
+        )
+        self.strictness_label.setToolTip(tip)
+        self.strictness_combo.setToolTip(tip)
+
+    def _selected_strictness(self) -> str:
+        """Return the label of the chosen strictness level."""
+        data = self.strictness_combo.currentData()
+        return data if isinstance(data, str) else DEFAULT_MATCH_STRICTNESS
 
     def _build_file_type_control(self) -> None:
         """Build the "File types" dropdown.
@@ -309,6 +357,14 @@ class MainWindow(QMainWindow):
         self.file_type_button.setText(text.replace("&", "&&"))
 
     # -- Slots --------------------------------------------------------------
+    def _on_help(self) -> None:
+        """Open a non-modal guide explaining how the app works."""
+        dialog = HelpDialog(self)
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def _on_new_window(self) -> None:
         """Open a second, independent search window that runs in parallel.
 
@@ -384,6 +440,7 @@ class MainWindow(QMainWindow):
             search_contents=self.content_check.isChecked(),
             case_sensitive=self.case_check.isChecked(),
             file_extensions=self._selected_extensions(),
+            strictness=self._selected_strictness(),
         )
         self._set_busy(True)
         self.stop_button.setEnabled(True)
