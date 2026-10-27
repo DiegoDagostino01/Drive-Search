@@ -8,7 +8,10 @@ Requires the GUI dependency (PySide6): ``pip install -e ".[gui]"``.
 """
 from __future__ import annotations
 
-from drive_search.gui.app import main
-
 if __name__ == "__main__":
+    import multiprocessing
+
+    from drive_search.gui.app import main
+
+    multiprocessing.freeze_support()
     raise SystemExit(main())

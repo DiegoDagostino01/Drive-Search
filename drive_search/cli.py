@@ -5,9 +5,14 @@ import argparse
 import logging
 import multiprocessing
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
+from tqdm import tqdm
+
 from .config import (
+    DEFAULT_CONTENT_PROCESSES,
+    DEFAULT_INDEX_MAX_BYTES,
     DEFAULT_MATCH_STRICTNESS,
     DEFAULT_SCAN_WORKERS,
     DEFAULT_WORKERS,
@@ -16,8 +21,9 @@ from .config import (
     strictness_by_label,
 )
 from .exporter import print_console, to_csv, to_excel
+from .index import ContentIndex, default_index_path, index_inside_roots
 from .main import run_search
-from .models import parse_query
+from .models import SearchProgress, parse_query
 from .paths import is_directory, path_exists
 
 logger = logging.getLogger(LOGGER_NAME)
@@ -30,7 +36,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "query",
-        help='Search text. Quote an exact phrase, e.g. "reprime sequence".',
+        nargs="?",
+        help='Search text. Quote an exact phrase, e.g. "reprime sequence". Optional with --clear-index.',
     )
     parser.add_argument(
         "--root",
@@ -100,11 +107,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--processes",
         type=int,
-        default=0,
+        default=DEFAULT_CONTENT_PROCESSES,
         help=(
-            "Parse content in N worker processes instead of threads to bypass "
-            "the GIL (best for CPU-bound Excel/Word parsing on local disks; use "
-            "roughly the CPU-core count). 0 = use threads (default)."
+            "Parse content in N worker processes to bypass the GIL "
+            f"(default: {DEFAULT_CONTENT_PROCESSES}, the CPU-core count). "
+            "0 = use threads instead (--workers)."
         ),
     )
     parser.add_argument(
@@ -112,6 +119,33 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Write results to a .csv or .xlsx file (chosen by extension).",
+    )
+    parser.add_argument(
+        "--index",
+        action="store_true",
+        help="Reuse the persistent content index (content searches; unchanged files skip parsing).",
+    )
+    parser.add_argument(
+        "--rebuild-index",
+        action="store_true",
+        help="Clear the content index before searching (implies --index).",
+    )
+    parser.add_argument(
+        "--clear-index",
+        action="store_true",
+        help="Delete the content index and exit.",
+    )
+    parser.add_argument(
+        "--index-path",
+        type=Path,
+        default=None,
+        help="Content index file (default: %%LOCALAPPDATA%%\\drive_search\\content_index.sqlite3).",
+    )
+    parser.add_argument(
+        "--index-max-size",
+        type=float,
+        default=DEFAULT_INDEX_MAX_BYTES / (1024 * 1024),
+        help="Cap the content index at this many MB; least-recently-used entries are dropped (default: 2048).",
     )
     parser.add_argument(
         "--top",
@@ -146,6 +180,35 @@ def _configure_logging(verbose: bool) -> None:
     )
 
 
+def _progress_bars() -> tuple[Callable[[SearchProgress], None], Callable[[], None]]:
+    """Return an ``on_progress`` callback drawing tqdm bars, and a function closing them.
+
+    Scanning shows a bar with an unknown total until the final scan event sets it;
+    reading shows a bar with a known total.
+    """
+    state: dict[str, tqdm | None] = {"bar": None, "phase": None}
+
+    def close() -> None:
+        if state["bar"] is not None:
+            state["bar"].close()
+            state["bar"] = None
+
+    def on_progress(event: SearchProgress) -> None:
+        if event.phase != state["phase"]:
+            close()
+            state["phase"] = event.phase
+            state["bar"] = tqdm(
+                desc=event.phase.capitalize(), unit="file", total=event.total
+            )
+        bar = state["bar"]
+        if event.total is not None:
+            bar.total = event.total
+        bar.n = event.processed
+        bar.refresh()
+
+    return on_progress, close
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point. Returns a process exit code."""
     multiprocessing.freeze_support()  # no-op unless run as a frozen (PyInstaller) exe
@@ -164,7 +227,21 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         roots.append(candidate)
 
-    query = parse_query(args.query, case_sensitive=args.case_sensitive)
+    query = parse_query(args.query, case_sensitive=args.case_sensitive) if args.query else None
+    index_max_bytes = int(args.index_max_size * 1024 * 1024)
+
+    if args.clear_index:
+        index = ContentIndex(args.index_path, max_bytes=index_max_bytes)
+        try:
+            index.clear()
+        finally:
+            index.close()
+        logger.info("Content index cleared: %s", index.path)
+        return 0
+
+    if query is None:
+        logger.error("A query is required unless --clear-index is given.")
+        return 2
     if not query.needles:
         logger.error("Empty query.")
         return 2
@@ -177,20 +254,41 @@ def main(argv: list[str] | None = None) -> int:
     processes = max(0, args.processes)
     top = args.top if args.top and args.top > 0 else None
 
+    index: ContentIndex | None = None
+    if args.index or args.rebuild_index:
+        inside = index_inside_roots(args.index_path or default_index_path(), roots)
+        if inside is not None:
+            logger.error(
+                "The content index cannot be stored inside a searched folder (%s); use --index-path elsewhere.",
+                inside,
+            )
+            return 2
+        index = ContentIndex(args.index_path, max_bytes=index_max_bytes)
+        if args.rebuild_index:
+            index.clear()
+
     logger.info("Searching %s for %r (content=%s)", roots, args.query, args.content)
-    results = run_search(
-        query,
-        roots=roots,
-        extensions=extensions,
-        content=args.content,
-        max_size_bytes=max_size_bytes,
-        max_content_bytes=max_content_bytes,
-        workers=workers,
-        scan_workers=scan_workers,
-        processes=processes,
-        top=top,
-        strictness=strictness_by_label(args.strictness),
-    )
+    on_progress, close_progress = _progress_bars()
+    try:
+        results = run_search(
+            query,
+            roots=roots,
+            extensions=extensions,
+            content=args.content,
+            max_size_bytes=max_size_bytes,
+            max_content_bytes=max_content_bytes,
+            workers=workers,
+            scan_workers=scan_workers,
+            processes=processes,
+            top=top,
+            strictness=strictness_by_label(args.strictness),
+            on_progress=on_progress,
+            index=index,
+        )
+    finally:
+        close_progress()
+        if index is not None:
+            index.close()
 
     print_console(results)
 

@@ -5,7 +5,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from ..config import DOC_EXTENSIONS
-from ..paths import extended_path
 from ._ole import ole_stream_text
 from .base import ContentMatcher, Segment
 
@@ -20,9 +19,7 @@ class DocMatcher(ContentMatcher):
 
     extensions = DOC_EXTENSIONS
 
-    def _iter_segments(self, path: Path) -> Iterator[Segment]:
-        with open(extended_path(path), "rb") as handle:
-            data = handle.read()
+    def _iter_segments(self, path: Path, data: bytes) -> Iterator[Segment]:
         text = ole_stream_text(data, "WordDocument")
         if text:
             yield text, "document body"

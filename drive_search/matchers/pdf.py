@@ -7,7 +7,6 @@ from pathlib import Path
 import fitz  # PyMuPDF
 
 from ..config import PDF_EXTENSIONS
-from ..paths import extended_path
 from .base import ContentMatcher, Segment
 
 # MuPDF prints non-fatal C-level warnings/errors (e.g. a broken embedded ICC
@@ -26,13 +25,8 @@ class PdfMatcher(ContentMatcher):
 
     extensions = PDF_EXTENSIONS
 
-    def _iter_segments(self, path: Path) -> Iterator[Segment]:
-        # Read the bytes ourselves and parse from an in-memory stream so MuPDF
-        # never holds an OS file handle. This prevents corrupt or locked PDFs
-        # from staying locked on Windows when parsing fails partway, and the
-        # extended-length path allows reads on deep (>260 char) network trees.
-        with open(extended_path(path), "rb") as handle:
-            data = handle.read()
+    def _iter_segments(self, path: Path, data: bytes) -> Iterator[Segment]:
+        # Parse from memory so MuPDF never holds an OS file handle (no lock on failure).
         with fitz.open(stream=data, filetype="pdf") as document:
             for page_index in range(document.page_count):
                 page = document.load_page(page_index)

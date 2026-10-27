@@ -34,5 +34,5 @@ QHeaderView::section {{
     padding: 4px 6px;
     border: none;
 }}
-QTableWidget {{ gridline-color: #e6e6e6; }}
+QTableView {{ gridline-color: #e6e6e6; }}
 """

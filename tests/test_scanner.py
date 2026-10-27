@@ -89,7 +89,7 @@ class ScannerTests(unittest.TestCase):
     def test_parallel_overlaps_directory_latency(self) -> None:
         wide = self.root / "wide"
         wide.mkdir()
-        for index in range(8):
+        for index in range(16):
             sub = wide / f"d{index}"
             sub.mkdir()
             (sub / "f.txt").write_text("x", encoding="utf-8")
@@ -97,7 +97,7 @@ class ScannerTests(unittest.TestCase):
         real_scan_dir = scanner._scan_dir
 
         def slow_scan_dir(*args: object, **kwargs: object):
-            time.sleep(0.03)
+            time.sleep(0.05)
             return real_scan_dir(*args, **kwargs)
 
         with patch.object(scanner, "_scan_dir", side_effect=slow_scan_dir):

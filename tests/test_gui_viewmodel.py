@@ -9,10 +9,12 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _fixtures import make_text_tree
 
-from drive_search.config import extensions_for_categories
+from drive_search.config import DEFAULT_CONTENT_PROCESSES, extensions_for_categories
+from drive_search.gui import viewmodel as viewmodel_module
 from drive_search.gui.viewmodel import (
     SearchRequest,
     SearchViewModel,
@@ -190,6 +192,33 @@ class SearchViewModelTests(unittest.TestCase):
         self.assertIn(("valve_report.txt", "valve"), tagged)
 
 
+class ProcessRoutingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _processes_passed(self, **request_kwargs) -> int:  # type: ignore[no-untyped-def]
+        with mock.patch.object(viewmodel_module, "run_search", return_value=[]) as run:
+            SearchViewModel().run(
+                SearchRequest(directories=[str(self.root)], query="reprime", **request_kwargs)
+            )
+        return run.call_args.kwargs["processes"]
+
+    def test_content_search_defaults_to_processes(self) -> None:
+        self.assertEqual(
+            self._processes_passed(search_contents=True), DEFAULT_CONTENT_PROCESSES
+        )
+
+    def test_explicit_zero_forces_threads(self) -> None:
+        self.assertEqual(self._processes_passed(search_contents=True, processes=0), 0)
+
+    def test_filename_search_uses_no_processes(self) -> None:
+        self.assertEqual(self._processes_passed(search_contents=False), 0)
+
+
 class FileTypeCategoryTests(unittest.TestCase):
     def test_no_categories_means_no_filter(self) -> None:
         self.assertIsNone(extensions_for_categories([]))
@@ -237,6 +266,98 @@ class ShortenPathTests(unittest.TestCase):
         self.assertTrue(result.startswith("\u2026"))
         self.assertIn("f.txt", result)
         self.assertNotIn(r"\a\b", result)
+
+
+class ContentIndexViewModelTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.root = self.dir / "tree"
+        self.root.mkdir()
+        make_text_tree(self.root)
+        self.vm = viewmodel_module.SearchViewModel(index_path=self.dir / "idx.sqlite3")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _request(self, **kwargs) -> viewmodel_module.SearchRequest:
+        base = dict(directories=[str(self.root)], query="reprime", search_contents=True)
+        base.update(kwargs)
+        return viewmodel_module.SearchRequest(**base)
+
+    def test_use_index_passes_index_and_closes_it(self) -> None:
+        with mock.patch.object(viewmodel_module, "run_search", return_value=[]) as run:
+            outcome = self.vm.run(self._request(use_index=True))
+        self.assertTrue(outcome.ok)
+        index = run.call_args.kwargs["index"]
+        self.assertIsNotNone(index)
+        self.assertEqual(index.path, self.dir / "idx.sqlite3")
+
+    def test_index_off_by_default(self) -> None:
+        with mock.patch.object(viewmodel_module, "run_search", return_value=[]) as run:
+            self.vm.run(self._request())
+        self.assertIsNone(run.call_args.kwargs["index"])
+
+    def test_index_ignored_for_filename_search(self) -> None:
+        with mock.patch.object(viewmodel_module, "run_search", return_value=[]) as run:
+            self.vm.run(self._request(use_index=True, search_contents=False))
+        self.assertIsNone(run.call_args.kwargs["index"])
+
+    def test_clear_and_stats(self) -> None:
+        with mock.patch.object(viewmodel_module, "run_search", return_value=[]):
+            self.vm.run(self._request(use_index=True))
+        stats = self.vm.index_stats()
+        self.assertEqual(stats.files, 0)
+        self.assertIsNone(self.vm.clear_index())
+
+    def test_index_stats_creates_no_file(self) -> None:
+        fresh = viewmodel_module.SearchViewModel(index_path=self.dir / "fresh.sqlite3")
+        self.assertEqual(fresh.index_stats().files, 0)
+        self.assertFalse((self.dir / "fresh.sqlite3").exists())
+
+    def test_clear_index_returns_error_message(self) -> None:
+        message = "The index is in use by another search."
+        with mock.patch.object(viewmodel_module.ContentIndex, "clear", return_value=message):
+            self.assertEqual(self.vm.clear_index(), message)
+
+
+class IndexLocationViewModelTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.root = self.dir / "tree"
+        self.root.mkdir()
+        make_text_tree(self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run(self, index_path: Path, use_index: bool = True):  # type: ignore[no-untyped-def]
+        vm = SearchViewModel(index_path=index_path)
+        request = SearchRequest(
+            directories=[str(self.root)],
+            query="reprime",
+            search_contents=True,
+            use_index=use_index,
+        )
+        with mock.patch.object(viewmodel_module, "run_search", return_value=[]) as run:
+            return vm.run(request), run
+
+    def test_index_inside_search_root_is_rejected(self) -> None:
+        outcome, run = self._run(self.root / "idx.sqlite3")
+        self.assertFalse(outcome.ok)
+        self.assertIn("searched folder", outcome.error)
+        run.assert_not_called()
+
+    def test_index_outside_search_roots_is_allowed(self) -> None:
+        outcome, run = self._run(self.dir / "idx.sqlite3")
+        self.assertTrue(outcome.ok)
+        run.assert_called_once()
+
+    def test_index_location_ignored_when_index_off(self) -> None:
+        outcome, run = self._run(self.root / "idx.sqlite3", use_index=False)
+        self.assertTrue(outcome.ok)
+        run.assert_called_once()
 
 
 if __name__ == "__main__":

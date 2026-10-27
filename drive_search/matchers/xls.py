@@ -7,7 +7,6 @@ from pathlib import Path
 import xlrd
 
 from ..config import XLS_EXTENSIONS
-from ..paths import extended_path
 from .base import ContentMatcher, Segment
 
 
@@ -27,16 +26,12 @@ _NULL_LOG = _NullLog()
 class XlsMatcher(ContentMatcher):
     """Yield each non-empty cell of a legacy ``.xls`` workbook.
 
-    Location mirrors the modern XLSX matcher (``sheet 'Data' cell B12``). Reads
-    the bytes itself so deep (>260 char) network paths work, the same way the PDF
-    matcher does.
+    Location mirrors the modern XLSX matcher (``sheet 'Data' cell B12``).
     """
 
     extensions = XLS_EXTENSIONS
 
-    def _iter_segments(self, path: Path) -> Iterator[Segment]:
-        with open(extended_path(path), "rb") as handle:
-            data = handle.read()
+    def _iter_segments(self, path: Path, data: bytes) -> Iterator[Segment]:
         book = xlrd.open_workbook(file_contents=data, logfile=_NULL_LOG)
         try:
             for sheet in book.sheets():

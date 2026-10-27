@@ -70,6 +70,13 @@ _HELP_HTML = f"""
       exact extensions you want, or leave it on <b>All</b> to search everything.
       Narrowing the types also makes the scan faster.</li>
 </ul>
+<p>
+  <b>Use content index</b> (available with <i>Search inside file contents</i>)
+  keeps a local copy of the text extracted from the files you search, so repeat
+  searches skip files that have not changed. This copy is stored in your Windows
+  user profile, not on the shared drive. To delete it, open <b>Index&hellip;</b>
+  and choose <b>Clear index</b>.
+</p>
 
 <h3 style="color:{EATON_BLUE};">4. Run the search</h3>
 <p>

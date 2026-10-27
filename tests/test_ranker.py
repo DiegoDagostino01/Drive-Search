@@ -139,6 +139,22 @@ class RankerTests(unittest.TestCase):
         self.assertTrue(any("filename matched" in item for item in results[0].evidence))
         self.assertTrue(any("content matched" in item for item in results[0].evidence))
 
+    def test_evidence_represents_every_needle(self) -> None:
+        query = parse_query("valve pump")
+        hits = [
+            _match("p.txt", "content", "valve", SCORE_CONTENT_PER_OCCURRENCE)
+            for _ in range(65)
+        ]
+        hits.append(_match("p.txt", "content", "pump", SCORE_CONTENT_PER_OCCURRENCE))
+
+        results = rank(hits, query)
+
+        self.assertTrue(any("'pump'" in item for item in results[0].evidence))
+        self.assertTrue(any("'valve'" in item for item in results[0].evidence))
+        self.assertLessEqual(
+            sum(item.startswith("content matched") for item in results[0].evidence), 5
+        )
+
 
 class RankMultiTests(unittest.TestCase):
     def test_groups_results_by_query(self) -> None:

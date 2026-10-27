@@ -5,7 +5,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from ..config import PPT_EXTENSIONS
-from ..paths import extended_path
 from ._ole import ole_stream_text
 from .base import ContentMatcher, Segment
 
@@ -20,9 +19,7 @@ class PptMatcher(ContentMatcher):
 
     extensions = PPT_EXTENSIONS
 
-    def _iter_segments(self, path: Path) -> Iterator[Segment]:
-        with open(extended_path(path), "rb") as handle:
-            data = handle.read()
+    def _iter_segments(self, path: Path, data: bytes) -> Iterator[Segment]:
         text = ole_stream_text(data, "PowerPoint Document")
         if text:
             yield text, "slide text"

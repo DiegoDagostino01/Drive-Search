@@ -63,8 +63,11 @@ class ProgressReportingTests(unittest.TestCase):
             show_progress=False,
             on_progress=lambda event: None,
         )
+        # Compare result *sets*: both runs walk the tree in (order-of-entry)
+        # filesystem order, which is not guaranteed to be identical between two
+        # separate scans on the same directory.
         self.assertEqual(
-            [m.path for m in baseline], [m.path for m in with_callback]
+            sorted(m.path for m in baseline), sorted(m.path for m in with_callback)
         )
 
     def test_cancellation_stops_before_processing(self) -> None:

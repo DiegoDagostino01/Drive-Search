@@ -1,10 +1,20 @@
 """Main window for the Drive Search GUI (thin: collect input, render results)."""
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import (
+    QModelIndex,
+    QObject,
+    QRunnable,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -23,8 +33,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSizePolicy,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QTreeView,
     QVBoxLayout,
     QWidget,
@@ -35,9 +44,11 @@ from ..config import (
     FILE_TYPE_CATEGORIES,
     MATCH_STRICTNESS_LEVELS,
 )
+from ..index import IndexStats
 from ..models import Match, SearchProgress
 from ..power import KEEP_AWAKE
 from .help_dialog import HelpDialog
+from .results_model import PATH_COLUMN, QUERY_COLUMN, ResultsTableModel
 from .viewmodel import (
     SearchOutcome,
     SearchRequest,
@@ -47,13 +58,45 @@ from .viewmodel import (
 )
 from .worker import SearchWorker
 
-_COLUMNS = ["Rank", "Query", "Filename", "Type", "Score", "Location", "Modified", "Path"]
-_PATH_COLUMN = _COLUMNS.index("Path")
-_QUERY_COLUMN = _COLUMNS.index("Query")
-#: Columns rendered right-aligned (numeric).
-_RIGHT_ALIGNED_COLUMNS = {_COLUMNS.index("Rank"), _COLUMNS.index("Score")}
+logger = logging.getLogger(__name__)
+
 #: Cap on rows shown live while a search is still running (final view is top-N).
 _LIVE_ROW_CAP = 1000
+
+
+def _format_bytes(num: int) -> str:
+    size = float(num)
+    for unit in ("B", "KB", "MB"):
+        if size < 1024:
+            return f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GB"
+
+
+class _IndexStatsSignals(QObject):
+    """Carries a background index-stats result back to the UI thread."""
+
+    loaded = Signal(int, object)  # (request token, IndexStats or None on failure)
+
+
+class _IndexStatsJob(QRunnable):
+    """Reads index statistics off the UI thread."""
+
+    def __init__(
+        self, viewmodel: SearchViewModel, token: int, signals: _IndexStatsSignals
+    ) -> None:
+        super().__init__()
+        self._viewmodel = viewmodel
+        self._token = token
+        self._signals = signals
+
+    def run(self) -> None:
+        try:
+            stats = self._viewmodel.index_stats()
+        except Exception:
+            logger.exception("Reading index statistics failed")
+            stats = None
+        self._signals.loaded.emit(self._token, stats)
 
 
 class _CheckableMenu(QMenu):
@@ -90,6 +133,7 @@ class MainWindow(QMainWindow):
         self._awake_held = False
         self._outcome = SearchOutcome()
         self._reading_start: float | None = None
+        self._reading_base = 0
         self._search_start: float | None = None
         self._phase = "scanning"
         self._processed = 0
@@ -100,6 +144,8 @@ class MainWindow(QMainWindow):
         self._current_display = ""
         self._stopping = False
         self._seen_paths: set[Path] = set()
+        self._busy = False
+        self._stats_token = 0
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._refresh_status)
@@ -168,14 +214,24 @@ class MainWindow(QMainWindow):
 
         options_row = QHBoxLayout()
         self.content_check = QCheckBox("Search inside file contents")
+        self.index_check = QCheckBox("Use content index (faster repeat searches)")
+        self.index_check.setToolTip(
+            "Stores extracted text locally in your user profile so unchanged files "
+            "aren't re-read; only files you search are indexed."
+        )
+        self.index_check.setEnabled(False)  # only meaningful with content search
+        self.content_check.toggled.connect(self._sync_index_check)
         self.case_check = QCheckBox("Case sensitive")
         options_row.addWidget(self.content_check)
+        options_row.addWidget(self.index_check)
         options_row.addWidget(self.case_check)
         self._build_strictness_control()
         options_row.addWidget(self.strictness_label)
         options_row.addWidget(self.strictness_combo)
         self._build_file_type_control()
         options_row.addWidget(self.file_type_button)
+        self._build_index_control()
+        options_row.addWidget(self.index_button)
         options_row.addStretch(1)
         self.search_button = QPushButton("Search")
         self.search_button.setDefault(True)
@@ -191,17 +247,18 @@ class MainWindow(QMainWindow):
         options_row.addWidget(self.export_button)
         layout.addLayout(options_row)
 
-        self.table = QTableWidget(0, len(_COLUMNS))
-        self.table.setHorizontalHeaderLabels(_COLUMNS)
-        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self._results = ResultsTableModel(self)
+        self.table = QTableView()
+        self.table.setModel(self._results)
+        self.table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(_PATH_COLUMN, QHeaderView.ResizeMode.Stretch)
-        self.table.itemDoubleClicked.connect(self._on_open_row)
+        header.setSectionResizeMode(PATH_COLUMN, QHeaderView.ResizeMode.Stretch)
+        self.table.doubleClicked.connect(self._on_open_row)
         layout.addWidget(self.table, 1)
 
         self.progress_bar = QProgressBar()
@@ -356,6 +413,60 @@ class MainWindow(QMainWindow):
             text = f"File types: {len(selected)} types"
         self.file_type_button.setText(text.replace("&", "&&"))
 
+    def _build_index_control(self) -> None:
+        """Build the "Index…" menu: a stats line plus a guarded "Clear index" action."""
+        self.index_button = QPushButton("Index\u2026")
+        self.index_button.setToolTip("Show or clear the local content index.")
+        menu = QMenu(self.index_button)
+        self._index_stats_action = menu.addAction("")
+        self._index_stats_action.setEnabled(False)
+        menu.aboutToShow.connect(self._refresh_index_stats)
+        menu.addSeparator()
+        self._clear_index_action = menu.addAction("Clear index\u2026")
+        self._clear_index_action.triggered.connect(self._on_clear_index)
+        self.index_button.setMenu(menu)
+
+    def _refresh_index_stats(self) -> None:
+        self._stats_token += 1
+        self._index_stats_action.setText("Loading\u2026")
+        signals = _IndexStatsSignals()
+        signals.loaded.connect(self._on_index_stats_loaded)
+        QThreadPool.globalInstance().start(
+            _IndexStatsJob(self._viewmodel, self._stats_token, signals)
+        )
+
+    def _on_index_stats_loaded(self, token: int, stats: IndexStats | None) -> None:
+        # Drop results from an earlier menu open that finished after a newer one.
+        if token == self._stats_token:
+            self._show_index_stats(stats)
+
+    def _show_index_stats(self, stats: IndexStats | None) -> None:
+        if stats is None:
+            self._index_stats_action.setText("Index statistics unavailable")
+            return
+        state = "" if stats.enabled else " (unavailable)"
+        self._index_stats_action.setText(
+            f"{stats.files:,} files indexed, {_format_bytes(stats.stored_bytes)} "
+            f"of {_format_bytes(stats.max_bytes)} used{state}"
+        )
+
+    def _on_clear_index(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Drive Search",
+            "Delete the content index? Cached text is removed from your user profile "
+            "and re-read on the next indexed search.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        error = self._viewmodel.clear_index()
+        if error is not None:
+            QMessageBox.warning(self, "Clear index", error)
+            return
+        self._refresh_index_stats()
+
     # -- Slots --------------------------------------------------------------
     def _on_help(self) -> None:
         """Open a non-modal guide explaining how the app works."""
@@ -441,6 +552,7 @@ class MainWindow(QMainWindow):
             case_sensitive=self.case_check.isChecked(),
             file_extensions=self._selected_extensions(),
             strictness=self._selected_strictness(),
+            use_index=self.index_check.isChecked(),
         )
         self._set_busy(True)
         self.stop_button.setEnabled(True)
@@ -454,12 +566,12 @@ class MainWindow(QMainWindow):
         self._current = ""
         self._stopping = False
         self._seen_paths = set()
-        self.table.setRowCount(0)
+        self._results.clear()
         multi_query = (
             len([part for part in self.query_edit.text().split(";") if part.strip()])
             > 1
         )
-        self.table.setColumnHidden(_QUERY_COLUMN, not multi_query)
+        self.table.setColumnHidden(QUERY_COLUMN, not multi_query)
         self.export_button.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setRange(0, 0)  # indeterminate (busy) while scanning
@@ -546,7 +658,9 @@ class MainWindow(QMainWindow):
                 self.progress_bar.setRange(0, 0)  # busy while the total is unknown
         elif self._total > 0:
             if self._reading_start is None:
+                # Reading runs during the scan, so the first event may already be past zero.
                 self._reading_start = time.monotonic()
+                self._reading_base = progress.processed
             if self.progress_bar.maximum() != self._total:
                 self.progress_bar.setRange(0, self._total)
             self.progress_bar.setValue(progress.processed)
@@ -593,8 +707,11 @@ class MainWindow(QMainWindow):
     def _eta_text(self, processed: int, total: int) -> str:
         if self._reading_start is None:
             return ""
+        done = processed - self._reading_base
+        if done <= 0:
+            return ""
         elapsed = time.monotonic() - self._reading_start
-        return eta_text(processed, total, elapsed)
+        return eta_text(done, total - self._reading_base, elapsed)
 
     def _on_export(self) -> None:
         if not self._outcome.results:
@@ -616,41 +733,19 @@ class MainWindow(QMainWindow):
             return
         self.status_label.setText(f"Exported {len(self._outcome.results)} result(s).")
 
-    def _on_open_row(self, item: QTableWidgetItem) -> None:
-        path_item = self.table.item(item.row(), _PATH_COLUMN)
-        if path_item is not None and path_item.text():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(path_item.text()))
+    def _on_open_row(self, index: QModelIndex) -> None:
+        match = self._results.match_at(index.row())
+        if match is not None:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(match.path)))
 
     # -- Rendering ----------------------------------------------------------
     def display_results(self, results: list[Match]) -> None:
         """Render the final ranked results, replacing any live rows."""
-        self.table.setRowCount(0)
-        self.table.setRowCount(len(results))
-        for row, match in enumerate(results):
-            self._fill_row(row, row + 1, match)
-
-    def _fill_row(self, row: int, rank_no: int, match: Match) -> None:
-        values = [
-            str(rank_no),
-            match.query,
-            match.path.name,
-            match.match_type,
-            f"{match.score:.0f}",
-            match.location,
-            match.modified.strftime("%Y-%m-%d %H:%M"),
-            str(match.path),
-        ]
-        for col, value in enumerate(values):
-            cell = QTableWidgetItem(value)
-            if col in _RIGHT_ALIGNED_COLUMNS:  # Rank, Score
-                cell.setTextAlignment(
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                )
-            self.table.setItem(row, col, cell)
+        self._results.set_matches(results)
 
     def _on_matched(self, batch: list[Match]) -> None:
         """Append newly found files live, de-duplicated by path."""
-        existing = self.table.rowCount()
+        existing = self._results.rowCount()
         if existing >= _LIVE_ROW_CAP:
             return
         fresh: list[Match] = []
@@ -660,11 +755,7 @@ class MainWindow(QMainWindow):
             self._seen_paths.add(match.path)
             fresh.append(match)
         fresh = fresh[: max(0, _LIVE_ROW_CAP - existing)]
-        if not fresh:
-            return
-        self.table.setRowCount(existing + len(fresh))
-        for offset, match in enumerate(fresh):
-            self._fill_row(existing + offset, existing + offset + 1, match)
+        self._results.append_matches(fresh)
 
     # -- Helpers ------------------------------------------------------------
     def _acquire_wake_lock(self) -> None:
@@ -679,6 +770,7 @@ class MainWindow(QMainWindow):
             self._awake_held = False
 
     def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
         self.search_button.setEnabled(not busy)
         self.add_folder_button.setEnabled(not busy)
         self.remove_folder_button.setEnabled(not busy)
@@ -686,6 +778,11 @@ class MainWindow(QMainWindow):
         self.folder_list.setEnabled(not busy)
         self.query_edit.setEnabled(not busy)
         self.file_type_button.setEnabled(not busy)
+        self.index_button.setEnabled(not busy)
+        self._sync_index_check()
+
+    def _sync_index_check(self) -> None:
+        self.index_check.setEnabled(self.content_check.isChecked() and not self._busy)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
         super().resizeEvent(event)
@@ -697,7 +794,8 @@ class MainWindow(QMainWindow):
         # destroyed while still running.
         if self._worker is not None and self._worker.isRunning():
             self._worker.stop()
-            self._worker.wait(3000)
+            if not self._worker.wait(5000):
+                logger.warning("Search worker still running 5 s after stop; closing anyway")
         self._release_wake_lock()
         MainWindow._windows.discard(self)
         super().closeEvent(event)

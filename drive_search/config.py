@@ -42,6 +42,7 @@ DEFAULT_MAX_SIZE_BYTES: Final = 50 * 1024 * 1024  # 50 MB
 #: network drive and, at high thread counts, the concurrent in-memory buffers can
 #: exhaust RAM -- so the content read is capped well below the overall size limit.
 DEFAULT_MAX_CONTENT_BYTES: Final = 5 * 1024 * 1024  # 5 MB
+DEFAULT_INDEX_MAX_BYTES: Final = 2 * 1024 * 1024 * 1024  # 2 GB cap on cached segments
 
 #: Default worker-thread count for content matching. Reading a file's bytes is
 #: I/O bound and releases the GIL, so on high-latency network/UNC shares the win
@@ -51,7 +52,12 @@ DEFAULT_MAX_CONTENT_BYTES: Final = 5 * 1024 * 1024  # 5 MB
 #: ``DEFAULT_MAX_SIZE_BYTES``), so pair a very high value with a smaller
 #: ``--max-size`` on memory-tight machines. Pass ``workers=`` to override, or
 #: ``processes=`` to parse on a process pool (CPU-bound parsing) instead.
-DEFAULT_WORKERS: Final = 96
+# UNC T:\Projects\787 (2.1 GB content): 32 threads ~11.6 MB/s vs 96 at ~7.9 MB/s (GIL-bound).
+DEFAULT_WORKERS: Final = 32
+
+#: Content-search worker processes (GUI and CLI default). UNC T:\Projects\787 reached ~39 MB/s at 12 processes vs ~12 MB/s with threads.
+# Capped at 16: each child holds its own parser memory, and gains flatten well before the ~60 MB/s network ceiling.
+DEFAULT_CONTENT_PROCESSES: Final = min(os.cpu_count() or 1, 16)
 
 #: Directory-scanning threads. Traversal is pure latency on network drives, so
 #: oversubscribe to overlap per-directory round-trips. It is cheap (little memory
@@ -249,5 +255,6 @@ RECENCY_DAYS: Final = 30
 #: Characters of context included on EACH side of a content hit (~200 total).
 SNIPPET_RADIUS: Final = 100
 
-#: Maximum content occurrences collected per file (bounds cost; score caps sooner).
-MAX_OCCURRENCES_PER_FILE: Final = 50
+#: Content occurrences collected per needle per file. Ranking sums at most
+#: ``SCORE_CONTENT_CAP / SCORE_CONTENT_PER_OCCURRENCE`` hits and shows 5 as evidence.
+MAX_OCCURRENCES_PER_NEEDLE: Final = 5

@@ -106,7 +106,17 @@ def _rank_one(
                 evidence.append(f"filename matched {hit.needle!r}: {hit.snippet}")
             elif hit.match_type == "folder":
                 evidence.append(f"folder matched {hit.needle!r}: {hit.location}")
-        for hit in content_hits[:5]:
+        # Round-robin one line per needle (first-seen order) so every covered needle is shown.
+        hits_by_needle: dict[str, list[Match]] = defaultdict(list)
+        for hit in content_hits:
+            hits_by_needle[hit.needle].append(hit)
+        shown_content = [
+            hits[round_index]
+            for round_index in range(max((len(h) for h in hits_by_needle.values()), default=0))
+            for hits in hits_by_needle.values()
+            if round_index < len(hits)
+        ][:5]
+        for hit in shown_content:
             evidence.append(
                 f"content matched {hit.needle!r} at {hit.location}: {hit.snippet}"
             )
