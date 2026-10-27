@@ -443,7 +443,9 @@ class CachedDocPrefilterTests(unittest.TestCase):
         queries = parse_queries("cde")
         self.assertEqual(main._index_task(self.entry, queries, self.index, None, self.gate), [])
 
-    def test_non_candidate_skips_lengths_and_locations(self) -> None:
+    def test_non_candidate_skips_locations(self) -> None:
+        # Lengths are decoded once per hit: they bound the text size for the read budget.
+        # Locations are decoded only for a candidate.
         with mock.patch.object(
             index_module, "_parse_lengths", wraps=index_module._parse_lengths
         ) as lengths, mock.patch.object(
@@ -452,10 +454,10 @@ class CachedDocPrefilterTests(unittest.TestCase):
             self.assertEqual(
                 main._index_task(self.entry, parse_queries("zzz"), self.index, None, self.gate), []
             )
-            lengths.assert_not_called()
+            lengths.assert_called_once()
             locations.assert_not_called()
             main._index_task(self.entry, parse_queries("abc"), self.index, None, self.gate)
-            lengths.assert_called_once()
+            self.assertEqual(lengths.call_count, 2)
             locations.assert_called_once()
 
     def test_might_match_is_case_aware(self) -> None:
@@ -641,6 +643,229 @@ class ContentIndexFollowUpTests(unittest.TestCase):
         with mock.patch.object(self.index, "_write_touches", side_effect=probe):
             self.assertEqual(self.index.get(entry), self.segments)
         self.assertEqual(lock_free, [True])
+
+
+class _EventBudget(main._ByteBudget):
+    """Byte budget that logs reserve/release into a list shared with the inflate probe."""
+
+    def __init__(self, budget: int, events: list[tuple[str, int]]) -> None:
+        super().__init__(budget)
+        self._events = events
+        self._log_lock = threading.Lock()
+        self.outstanding = 0
+
+    def reserve(self, amount: int) -> int:
+        granted = super().reserve(amount)
+        with self._log_lock:
+            self.outstanding += granted
+            self._events.append(("reserve", granted))
+        return granted
+
+    def release(self, amount: int) -> None:
+        with self._log_lock:
+            self.outstanding -= amount
+            self._events.append(("release", amount))
+        super().release(amount)
+
+
+def _stored_text_blob(db: Path) -> bytes:
+    conn = sqlite3.connect(db)
+    try:
+        (blob,) = conn.execute("SELECT text FROM files").fetchone()
+    finally:
+        conn.close()
+    return blob
+
+
+class ReserveBeforeInflateTests(unittest.TestCase):
+    """A cached hit reserves its decoded-size bound on the read budget before the text inflates."""
+
+    SEGMENTS = [
+        ("plain ascii " + NEEDLE, "p1"),
+        ("中文 ünïcode 😀", "p2"),
+        ("lone \ud800 surrogate", "p3"),
+    ]
+    QUERY = "ascii"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.db = self.dir / "index.sqlite3"
+        self.index = ContentIndex(self.db)
+        self.entry = _entry(self.dir / "x.txt")
+        self.index.put(self.entry, self.SEGMENTS)
+        self.gate = main._ParseGate()
+        self.events: list[tuple[str, int]] = []
+        self.text_blob = _stored_text_blob(self.db)
+        self.expected = matcher_for(self.entry.path).match_segments(
+            self.entry, parse_queries(self.QUERY), self.SEGMENTS
+        )
+
+    def tearDown(self) -> None:
+        self.index.close()
+        self._tmp.cleanup()
+
+    def _inflate_probe(self):  # type: ignore[no-untyped-def]
+        """Log every inflate, tagged ``inflate-text`` for the stored text blob only."""
+        real = index_module._inflate
+
+        def probe(blob: bytes, limit: int) -> bytes:
+            kind = "inflate-text" if blob == self.text_blob else "inflate-other"
+            self.events.append((kind, limit))
+            return real(blob, limit)
+
+        return mock.patch.object(index_module, "_inflate", new=probe)
+
+    def _kinds(self) -> list[str]:
+        return [kind for kind, _ in self.events]
+
+    def _overwrite(self, sql: str, params: tuple) -> None:  # type: ignore[type-arg]
+        raw = sqlite3.connect(self.db)
+        try:
+            raw.execute(sql, params)
+            raw.commit()
+        finally:
+            raw.close()
+
+    def test_text_inflate_follows_reservation_and_is_sized_from_it(self) -> None:
+        budget = _EventBudget(main._READ_BUDGET_BYTES, self.events)
+        with mock.patch.object(main, "_read_budget", budget), self._inflate_probe():
+            found = main._index_task(self.entry, parse_queries(self.QUERY), self.index, None, self.gate)
+        self.assertEqual(found, self.expected)
+        kinds = self._kinds()
+        self.assertEqual(kinds.count("inflate-text"), 1)
+        self.assertLess(kinds.index("reserve"), kinds.index("inflate-text"))
+        granted = self.events[kinds.index("reserve")][1]
+        inflate_limit = self.events[kinds.index("inflate-text")][1]
+        decoded = len("".join(text for text, _ in self.SEGMENTS).encode("utf-8", "surrogatepass"))
+        self.assertGreaterEqual(inflate_limit, decoded)  # the bound covers the real text
+        self.assertEqual(granted, main._HIT_COPIES * inflate_limit)
+        self.assertEqual(budget.outstanding, 0)
+
+    def test_inflate_waits_until_the_budget_has_room(self) -> None:
+        size = main._HIT_COPIES * self.index.probe(self.entry).decoded_bound
+        budget = _EventBudget(size, self.events)
+        held = budget.reserve(size)  # another worker holds the whole budget
+        found: list = []
+
+        def worker() -> None:
+            found.extend(main._index_task(self.entry, parse_queries(self.QUERY), self.index, None, self.gate))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        with mock.patch.object(main, "_read_budget", budget), self._inflate_probe():
+            thread.start()
+            try:
+                thread.join(timeout=0.3)
+                self.assertTrue(thread.is_alive())  # parked in reserve, not inflating
+                self.assertNotIn("inflate-text", self._kinds())
+            finally:
+                budget.release(held)  # always free the worker, even when an assertion fails
+            thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(found, self.expected)
+        kinds = self._kinds()
+        self.assertLess(kinds.index("release"), kinds.index("inflate-text"))
+        self.assertEqual(budget.outstanding, 0)
+
+    def test_over_cap_hit_releases_its_reservation(self) -> None:
+        big = _entry(self.dir / "big.txt")
+        self.index.put(big, [("x" * 5000, "loc")])
+        budget = _EventBudget(main._READ_BUDGET_BYTES, self.events)
+        with mock.patch.object(main, "_read_budget", budget), mock.patch.object(
+            index_module, "_MAX_DECODED_BYTES", 1000
+        ), self.assertLogs(LOGGER_NAME, level="WARNING"):
+            # Over-cap is a miss: the file is re-read (absent here, so skipped), the row is kept.
+            main._index_task(big, parse_queries("x"), self.index, None, self.gate)
+        self.assertIn("reserve", self._kinds())
+        self.assertEqual(budget.outstanding, 0)
+        self.assertEqual(self.index.stats().files, 2)
+
+    def test_corrupt_text_releases_and_drops_row(self) -> None:
+        self._overwrite("UPDATE files SET text = ?", (b"not zlib data",))
+        budget = _EventBudget(main._READ_BUDGET_BYTES, self.events)
+        with mock.patch.object(main, "_read_budget", budget), self.assertLogs(LOGGER_NAME, level="WARNING"):
+            main._index_task(self.entry, parse_queries(self.QUERY), self.index, None, self.gate)
+        self.assertIn("reserve", self._kinds())
+        self.assertEqual(budget.outstanding, 0)
+        self.assertEqual(self.index.stats().files, 0)
+
+    def test_lengths_shorter_than_text_is_corrupt_not_a_miss(self) -> None:
+        # One code point claimed for text that is far longer: the bound is too small, so
+        # the row is corrupt (dropped), not merely over the cap (kept).
+        self._overwrite("UPDATE files SET lengths = ?", (zlib.compress((1).to_bytes(4, "little")),))
+        budget = _EventBudget(main._READ_BUDGET_BYTES, self.events)
+        with mock.patch.object(main, "_read_budget", budget), self.assertLogs(
+            LOGGER_NAME, level="WARNING"
+        ) as captured:
+            main._index_task(self.entry, parse_queries(self.QUERY), self.index, None, self.gate)
+        self.assertIn("Corrupt index entry", captured.output[0])
+        self.assertEqual(budget.outstanding, 0)
+        self.assertEqual(self.index.stats().files, 0)
+
+    def test_exception_in_match_releases_reservation(self) -> None:
+        budget = _EventBudget(main._READ_BUDGET_BYTES, self.events)
+        with mock.patch.object(main, "_read_budget", budget), mock.patch.object(
+            index_module.CachedDoc, "might_match", side_effect=RuntimeError("boom")
+        ):
+            with self.assertRaises(RuntimeError):
+                main._index_task(self.entry, parse_queries(self.QUERY), self.index, None, self.gate)
+        self.assertIn("reserve", self._kinds())
+        self.assertEqual(budget.outstanding, 0)
+
+    def test_decoded_bound_covers_multibyte_text(self) -> None:
+        texts = ["abc", "中" * 100, "😀" * 50, "\ud800" * 10, "ß İ ﬁ", ""]
+        for i, text in enumerate(texts):
+            entry = _entry(self.dir / f"m{i}.txt")
+            self.index.put(entry, [(text, "loc")])
+            pending = self.index.probe(entry)
+            self.assertIsNotNone(pending)
+            actual = len(text.encode("utf-8", "surrogatepass"))
+            with self.subTest(text=text[:10]):
+                self.assertGreaterEqual(pending.decoded_bound, actual)
+                doc = pending.load()
+                self.assertIsNotNone(doc)
+                self.assertEqual(doc.text_bytes, actual)
+
+
+    def test_reservation_shrinks_to_decoded_size_after_load(self) -> None:
+        budget = _EventBudget(main._READ_BUDGET_BYTES, self.events)
+        held_at_match: list[int] = []
+        real_might_match = index_module.CachedDoc.might_match
+
+        def record(doc, queries):  # type: ignore[no-untyped-def]
+            held_at_match.append(budget.outstanding)
+            return real_might_match(doc, queries)
+
+        with mock.patch.object(main, "_read_budget", budget), self._inflate_probe(), mock.patch.object(
+            index_module.CachedDoc, "might_match", record
+        ):
+            found = main._index_task(self.entry, parse_queries(self.QUERY), self.index, None, self.gate)
+        self.assertEqual(found, self.expected)
+        decoded = len("".join(text for text, _ in self.SEGMENTS).encode("utf-8", "surrogatepass"))
+        # Matching runs under the shrunken reservation: 3 x the real decoded size, not 3 x the bound.
+        self.assertEqual(held_at_match, [main._HIT_COPIES * decoded])
+        bound = self.events[self._kinds().index("inflate-text")][1]
+        self.assertGreater(bound, decoded)
+        # The surplus is handed back right after the inflate, and nothing stays outstanding.
+        self.assertIn(("release", main._HIT_COPIES * (bound - decoded)), self.events)
+        self.assertLess(self._kinds().index("inflate-text"), self.events.index(
+            ("release", main._HIT_COPIES * (bound - decoded))
+        ))
+        self.assertEqual(budget.outstanding, 0)
+
+    def test_lengths_over_cap_is_miss_and_row_kept(self) -> None:
+        with mock.patch.object(index_module, "_MAX_LENGTHS_BYTES", 2):
+            self.assertIsNone(self.index.probe(self.entry))
+        self.assertEqual(self.index.stats().files, 1)
+        self.assertIsNotNone(self.index.probe(self.entry))
+
+    def test_oversize_lengths_are_not_stored(self) -> None:
+        with mock.patch.object(index_module, "_MAX_LENGTHS_BYTES", 8), self.assertLogs(
+            LOGGER_NAME, level="INFO"
+        ) as captured:
+            self.index.put(_entry(self.dir / "many.txt"), [("a", "l")] * 3)  # 12 bytes of lengths
+        self.assertIn("too large to cache", captured.output[0])
+        self.assertEqual(self.index.stats().files, 1)  # only the setUp row
 
 
 class CliIndexArgumentTests(unittest.TestCase):

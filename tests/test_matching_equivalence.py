@@ -1,7 +1,9 @@
 """Equivalence: the casefold-once content loop must return the exact pre-change Match list.
 
-``_reference_search_all`` is a verbatim copy of the pre-optimisation loop in
-``ContentMatcher.search_all`` (casefolding per call), kept here as the oracle.
+``_reference_search_all`` is a copy of the pre-optimisation loop in
+``ContentMatcher.search_all`` (casefolding per call), kept here as the oracle. The one
+deliberate difference is the snippet: when casefolding changes a segment's length
+(``ß``, ``İ``) the oracle maps folded offsets back to the original text (F18).
 """
 from __future__ import annotations
 
@@ -29,6 +31,31 @@ def _reference_find_indices(haystack: str, needle: str, *, case_sensitive: bool)
         indices.append(idx)
         start = idx + len(ndl)
     return indices
+
+
+def _reference_snippet(
+    text: str, idx: int, needle: str, *, case_sensitive: bool
+) -> str:
+    """Snippet oracle for a match at ``idx`` (an index into the folded text when folding).
+
+    Casefolding that keeps the length (the usual case) addresses ``text`` directly.
+    When the folded length differs, the folded span is mapped back to ``text`` with a
+    naive character-by-character walk, independent of ``_fold_offsets``/``bisect``.
+    """
+    if case_sensitive or len(text.casefold()) == len(text):
+        return build_snippet(text, idx, len(needle))
+    end = idx + len(needle.casefold())
+    lo = hi = -1
+    pos = 0
+    for i, ch in enumerate(text):
+        nxt = pos + len(ch.casefold())
+        if lo < 0 and nxt > idx:
+            lo = i
+        if nxt >= end:
+            hi = i + 1
+            break
+        pos = nxt
+    return build_snippet(text, lo, hi - lo)
 
 
 def _reference_search_all(
@@ -59,7 +86,9 @@ def _reference_search_all(
                         path=entry.path,
                         match_type="content",
                         score=SCORE_CONTENT_PER_OCCURRENCE,
-                        snippet=build_snippet(text, idx, len(needle)),
+                        snippet=_reference_snippet(
+                            text, idx, needle, case_sensitive=query.case_sensitive
+                        ),
                         location=location,
                         modified=modified,
                         size_bytes=size,

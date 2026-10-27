@@ -35,6 +35,10 @@ logger = logging.getLogger(LOGGER_NAME)
 #: Sentinels for the parallel walker's queues.
 _DONE = object()
 _SHUTDOWN = object()
+#: Max files per output batch; larger directories are split.
+_BATCH_CAP = 512
+#: Windows DirEntry.stat() is served from the scandir cache, so time it only elsewhere.
+_TIME_STAT = os.name != "nt"
 
 
 def iter_files(
@@ -62,27 +66,29 @@ def iter_files(
     ``scan_workers <= 1`` the walk is a deterministic depth-first traversal.
     """
     skip_lower = {name.casefold() for name in skip_dirs}
+    root_str = os.fspath(root)
     if scan_workers <= 1:
-        yield from _walk_serial(root, skip_lower, max_size_bytes, extensions)
+        yield from _walk_serial(root_str, skip_lower, max_size_bytes, extensions)
     else:
         yield from _walk_parallel(
-            root, skip_lower, max_size_bytes, extensions, scan_workers
+            root_str, skip_lower, max_size_bytes, extensions, scan_workers
         )
 
 
 def _scan_dir(
-    current: Path,
+    current: str,
     skip_lower: set[str],
     max_size_bytes: int,
     extensions: frozenset[str] | None,
-) -> tuple[list[Path], list[FileEntry]]:
-    """Scan one directory; return (sub-directories, file entries). Never raises.
+) -> tuple[list[str], list[FileEntry]]:
+    """Scan one directory; return (sub-directory paths, file entries). Never raises.
 
-    A directory listing or an individual file ``stat`` slower than
+    Paths stay as strings; a :class:`~pathlib.Path` is built only for accepted
+    files. A directory listing or an individual file ``stat`` slower than
     :data:`~drive_search.config.SLOW_IO_WARN_SECONDS` is logged at WARNING with
     its path, so the log pinpoints the network locations that stall a scan.
     """
-    subdirs: list[Path] = []
+    subdirs: list[str] = []
     files: list[FileEntry] = []
     entry_count = 0
     start = time.monotonic()
@@ -90,40 +96,45 @@ def _scan_dir(
         with os.scandir(extended_path(current)) as entries:
             for entry in entries:
                 entry_count += 1
-                child = current / entry.name
+                name = entry.name
                 try:
                     if entry.is_dir(follow_symlinks=False):
-                        if entry.name.casefold() not in skip_lower:
-                            subdirs.append(child)
+                        if name.casefold() not in skip_lower:
+                            subdirs.append(os.path.join(current, name))
                     elif entry.is_file(follow_symlinks=False):
-                        if entry.name.startswith(SKIP_FILE_PREFIXES):
+                        if name.startswith(SKIP_FILE_PREFIXES):
                             continue  # Office owner/lock file (~$...), not a doc
-                        if extensions is not None and not _accepted(
-                            entry.name, extensions
-                        ):
+                        if extensions is not None and not _accepted(name, extensions):
                             continue
-                        stat_start = time.monotonic()
+                        stat_start = time.monotonic() if _TIME_STAT else 0.0
                         try:
                             stat = entry.stat(follow_symlinks=False)
                         except OSError as exc:
-                            logger.debug("Cannot stat %s: %s", child, exc)
-                            continue
-                        stat_elapsed = time.monotonic() - stat_start
-                        if stat_elapsed >= SLOW_IO_WARN_SECONDS:
-                            logger.warning(
-                                "Slow file stat (%.1fs): %s", stat_elapsed, child
+                            logger.debug(
+                                "Cannot stat %s: %s", os.path.join(current, name), exc
                             )
+                            continue
+                        if _TIME_STAT:
+                            stat_elapsed = time.monotonic() - stat_start
+                            if stat_elapsed >= SLOW_IO_WARN_SECONDS:
+                                logger.warning(
+                                    "Slow file stat (%.1fs): %s",
+                                    stat_elapsed,
+                                    os.path.join(current, name),
+                                )
                         if stat.st_size > max_size_bytes:
                             continue
                         files.append(
                             FileEntry(
-                                path=child,
+                                path=Path(os.path.join(current, name)),
                                 size_bytes=stat.st_size,
                                 mtime=stat.st_mtime,
                             )
                         )
                 except OSError as exc:
-                    logger.debug("Skipping entry %s: %s", child, exc)
+                    logger.debug(
+                        "Skipping entry %s: %s", os.path.join(current, name), exc
+                    )
     except OSError as exc:
         # PermissionError, FileNotFoundError, NotADirectoryError, etc.
         logger.debug("Cannot scan %s: %s", current, exc)
@@ -139,13 +150,13 @@ def _scan_dir(
 
 
 def _walk_serial(
-    root: Path,
+    root: str,
     skip_lower: set[str],
     max_size_bytes: int,
     extensions: frozenset[str] | None,
 ) -> Iterator[FileEntry]:
     """Deterministic depth-first walk (used when ``scan_workers <= 1``)."""
-    stack: list[Path] = [root]
+    stack: list[str] = [root]
     while stack:
         subdirs, files = _scan_dir(stack.pop(), skip_lower, max_size_bytes, extensions)
         stack.extend(subdirs)
@@ -153,7 +164,7 @@ def _walk_serial(
 
 
 def _walk_parallel(
-    root: Path,
+    root: str,
     skip_lower: set[str],
     max_size_bytes: int,
     extensions: frozenset[str] | None,
@@ -161,25 +172,33 @@ def _walk_parallel(
 ) -> Iterator[FileEntry]:
     """Concurrent walk: a pool of threads scans directories to overlap latency.
 
-    Each directory is one unit of work. A worker scans it, streams its files to a
-    bounded output queue (back-pressure), and enqueues its sub-directories. An
-    ``outstanding`` counter tracks directories not yet finished; when it reaches
-    zero the walk is complete. The generator's ``finally`` tears the pool down
-    cleanly even if the caller abandons iteration early (e.g. on cancel).
+    Each directory is one unit of work. A worker scans it, puts its files on a
+    output queue as one batch per :data:`_BATCH_CAP` entries (back-pressure
+    caps buffered entries), and enqueues its sub-directories. An ``outstanding`` counter
+    tracks directories not yet finished; when it reaches zero the walk is complete.
+    The generator's ``finally`` tears the pool down cleanly even if the caller
+    abandons iteration early (e.g. on cancel).
     """
     dir_queue: queue.Queue = queue.Queue()
-    out_queue: queue.Queue = queue.Queue(maxsize=max(2000, scan_workers * 256))
+    # Back-pressure is on buffered FileEntry count, so memory tracks the entry bound.
+    entry_budget = max(2000, scan_workers * 256)
+    out_queue: queue.Queue = queue.Queue()
+    buffered = [0]
+    space = threading.Condition()
     stop = threading.Event()
     lock = threading.Lock()
     outstanding = [1]  # directories enqueued but not yet fully processed
 
-    def put_output(item: object) -> None:
-        while not stop.is_set():
-            try:
-                out_queue.put(item, timeout=0.2)
-                return
-            except queue.Full:
-                continue
+    def put_output(files: list[FileEntry]) -> None:
+        n = len(files)
+        with space:
+            # A single batch may exceed the budget when the queue is empty, so progress is guaranteed.
+            while buffered[0] and buffered[0] + n > entry_budget:
+                if stop.is_set():
+                    return
+                space.wait(0.2)
+            buffered[0] += n
+        out_queue.put(files)
 
     def worker() -> None:
         while True:
@@ -192,10 +211,10 @@ def _walk_parallel(
                 subdirs, files = _scan_dir(
                     current, skip_lower, max_size_bytes, extensions
                 )
-                for entry in files:
+                for offset in range(0, len(files), _BATCH_CAP):
                     if stop.is_set():
                         break
-                    put_output(entry)
+                    put_output(files[offset : offset + _BATCH_CAP])
                 if subdirs and not stop.is_set():
                     with lock:
                         outstanding[0] += len(subdirs)
@@ -206,7 +225,7 @@ def _walk_parallel(
                     outstanding[0] -= 1
                     finished = outstanding[0] == 0
                 if finished:
-                    put_output(_DONE)
+                    out_queue.put(_DONE)
 
     threads = [
         threading.Thread(target=worker, name=f"scan-{i}", daemon=True)
@@ -218,12 +237,17 @@ def _walk_parallel(
 
     try:
         while True:
-            item = out_queue.get()
-            if item is _DONE:
+            batch = out_queue.get()
+            if batch is _DONE:
                 break
-            yield item
+            with space:
+                buffered[0] -= len(batch)
+                space.notify_all()
+            yield from batch
     finally:
         stop.set()
+        with space:
+            space.notify_all()
         for _ in range(scan_workers):
             dir_queue.put(_SHUTDOWN)
         try:

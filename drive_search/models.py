@@ -107,14 +107,41 @@ class SearchQuery:
         return text if self.case_sensitive else text.casefold()
 
 
+def _dedupe_needles(
+    phrases: list[str], terms: list[str], *, case_sensitive: bool
+) -> tuple[list[str], list[str]]:
+    """Drop needles that duplicate an earlier one, keeping the first spelling.
+
+    Duplicates are judged on the same key the matchers compare on: ``casefold()``
+    for case-insensitive queries, the exact string for case-sensitive ones. Phrases
+    are scanned before terms, matching the :attr:`SearchQuery.needles` order, so the
+    surviving spelling is the first one the user typed in that order.
+    """
+    seen: set[str] = set()
+    kept: list[list[str]] = []
+    for group in (phrases, terms):
+        unique: list[str] = []
+        for needle in group:
+            key = needle if case_sensitive else needle.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(needle)
+        kept.append(unique)
+    return kept[0], kept[1]
+
+
 def parse_query(raw: str, *, case_sensitive: bool = False) -> SearchQuery:
     """Split a raw query string into AND terms and quoted exact phrases.
 
-    Examples::
+    Repeated needles are dropped here (once, at parse time) so the matcher, ranker
+    and live stream all see the same needle list. Otherwise ``Pump pump`` would scan
+    the same occurrences twice and double-count them in the score. Examples::
 
         reprime pump        -> terms=["reprime", "pump"], phrases=[]
         "reprime sequence"  -> terms=[], phrases=["reprime sequence"]
         valve "shut off"    -> terms=["valve"], phrases=["shut off"]
+        Pump pump           -> terms=["Pump"] (case-insensitive); two terms when case-sensitive
     """
     raw = raw.strip()
     try:
@@ -137,6 +164,7 @@ def parse_query(raw: str, *, case_sensitive: bool = False) -> SearchQuery:
     if not phrases and not terms and raw:
         terms.append(raw)
 
+    phrases, terms = _dedupe_needles(phrases, terms, case_sensitive=case_sensitive)
     return SearchQuery(
         terms=terms, phrases=phrases, raw=raw, case_sensitive=case_sensitive
     )

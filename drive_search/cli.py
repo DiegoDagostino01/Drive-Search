@@ -16,6 +16,7 @@ from .config import (
     DEFAULT_MATCH_STRICTNESS,
     DEFAULT_SCAN_WORKERS,
     DEFAULT_WORKERS,
+    LOCAL_SCAN_WORKERS,
     LOGGER_NAME,
     MATCH_STRICTNESS_LEVELS,
     strictness_by_label,
@@ -98,10 +99,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--scan-workers",
         type=int,
-        default=DEFAULT_SCAN_WORKERS,
+        default=None,
         help=(
-            "Directory-scanning threads to overlap network latency "
-            f"(default: {DEFAULT_SCAN_WORKERS}; 1 = serial)."
+            "Directory-scanning threads to overlap network latency (default: "
+            f"{LOCAL_SCAN_WORKERS} on a fixed local drive, {DEFAULT_SCAN_WORKERS} "
+            "on network/unknown drives; 1 = serial)."
         ),
     )
     parser.add_argument(
@@ -250,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
     max_size_bytes = int(args.max_size * 1024 * 1024)
     max_content_bytes = int(args.max_content_size * 1024 * 1024)
     workers = max(1, args.workers)
-    scan_workers = max(1, args.scan_workers)
+    scan_workers = None if args.scan_workers is None else max(1, args.scan_workers)
     processes = max(0, args.processes)
     top = args.top if args.top and args.top > 0 else None
 

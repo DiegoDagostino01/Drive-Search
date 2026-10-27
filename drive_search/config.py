@@ -59,11 +59,18 @@ DEFAULT_WORKERS: Final = 32
 # Capped at 16: each child holds its own parser memory, and gains flatten well before the ~60 MB/s network ceiling.
 DEFAULT_CONTENT_PROCESSES: Final = min(os.cpu_count() or 1, 16)
 
-#: Directory-scanning threads. Traversal is pure latency on network drives, so
-#: oversubscribe to overlap per-directory round-trips. It is cheap (little memory
-#: or CPU), so it can run ahead of content matching and keep the read pool fed.
-#: Use 1 for a serial (deterministic) walk.
+#: Directory-scanning threads for remote (UNC / mapped network) and unknown drives.
+#: Traversal is pure latency on network drives, so oversubscribe to overlap
+#: per-directory round-trips. It is cheap (little memory or CPU), so it can run
+#: ahead of content matching and keep the read pool fed. Use 1 for a serial walk.
 DEFAULT_SCAN_WORKERS: Final = 24
+
+#: Directory-scanning threads for a fixed local drive (Windows only; the default
+#: when the caller passes no ``scan_workers``). Scan-only, 200k files, median files/s:
+#: generated flat tree 1: 100k, 2: 79k, 4: 67k, 24: 62k; real C:\Windows (slow
+#: listings) 1: 8.7k, 2: 10.6k, 4: 10.8k, 24: 10.9k. 2 keeps worst-case loss to ~20%
+#: on either tree (1 is an equally defensible choice). Remote keeps 24.
+LOCAL_SCAN_WORKERS: Final = 2
 
 #: A single directory listing (or file stat) slower than this many seconds is
 #: logged at WARNING with its path, to pinpoint the specific network locations

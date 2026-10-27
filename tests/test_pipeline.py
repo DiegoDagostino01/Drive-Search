@@ -134,9 +134,16 @@ class PipelineTests(unittest.TestCase):
 
     def test_cancel_returns_promptly_with_partial_results(self) -> None:
         self._write_content_corpus(20)
+        started = [0]
+        started_lock = threading.Lock()
 
         def slow_content(entry, queries):  # type: ignore[no-untyped-def]
-            if entry.path.name == "doc000.txt":
+            # The first WORKERS reads finish at once, whatever order the scan yields
+            # files in; the rest stall until the cancel fires.
+            with started_lock:
+                started[0] += 1
+                fast = started[0] <= WORKERS
+            if fast:
                 return _original_content_match(entry, queries)
             time.sleep(3)
             return []
@@ -154,7 +161,14 @@ class PipelineTests(unittest.TestCase):
             )
             elapsed = time.monotonic() - start
         self.assertLess(elapsed, 1.5)
-        self.assertEqual([m.path.name for m in results], ["doc000.txt"])
+        names = {m.path.name for m in results}
+        self.assertTrue(names, "cancel should still return the reads that finished")
+        self.assertTrue(names <= {f"doc{i:03}.txt" for i in range(20)})
+
+    def test_await_done_with_nothing_pending_returns_at_once(self) -> None:
+        start = time.monotonic()
+        self.assertEqual(main._await_done({}, None), set())
+        self.assertLess(time.monotonic() - start, 0.05)
 
     def test_inflight_cap_uses_processes_when_set(self) -> None:
         self._write_content_corpus(60)
@@ -216,40 +230,6 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(len(results), 10)
         self.assertGreater(len(calls), 0)
         self.assertTrue(any("on_match callback failed" in line for line in logs.output))
-
-    def test_process_mode_read_ahead_is_bounded_by_budget(self) -> None:
-        self._write_content_corpus(60)  # each file is 12 bytes
-        held = {"count": 0, "peak": 0}
-        held_lock = threading.Lock()
-        real_read = main._read_bytes
-
-        def counted_read(entry):  # type: ignore[no-untyped-def]
-            data = real_read(entry)
-            with held_lock:
-                held["count"] += 1
-                held["peak"] = max(held["peak"], held["count"])
-            return data
-
-        def parse_and_release(entry, queries, data=None):  # type: ignore[no-untyped-def]
-            time.sleep(0.01)
-            with held_lock:
-                held["count"] -= 1
-            return []
-
-        with mock.patch.object(main, "ProcessPoolExecutor", ThreadPoolExecutor), \
-                mock.patch.object(main, "_read_bytes", counted_read), \
-                mock.patch.object(main, "_content_match", parse_and_release), \
-                mock.patch.object(main, "_read_budget", main._ByteBudget(3 * 12)):
-            run_search(
-                parse_query("reprime"),
-                roots=[self.root],
-                content=True,
-                workers=16,
-                processes=WORKERS,
-                show_progress=False,
-            )
-        self.assertLessEqual(held["peak"], 3)
-        self.assertGreater(held["peak"], 1)
 
     def test_engine_does_not_import_tqdm(self) -> None:
         source = Path(main.__file__).read_text(encoding="utf-8")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import OrderedDict
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +25,8 @@ _PREFIX_MIN_COMPACT_RATIO_DENOMINATOR = 4
 _DEFAULT_PREFIX_RATIO = (
     _PREFIX_MIN_COMPACT_RATIO_NUMERATOR / _PREFIX_MIN_COMPACT_RATIO_DENOMINATOR
 )
+#: Parents kept in the per-matcher cache; the walker interleaves directories.
+_PARENT_CACHE_MAX = 4096
 
 
 class FilenameMatcher(Matcher):
@@ -61,6 +64,9 @@ class FilenameMatcher(Matcher):
             self._min_prefix_chars = strictness.min_prefix_chars
             self._min_prefix_ratio = strictness.min_prefix_ratio
             self._whole_word = strictness.whole_word
+        # parent_text -> {(case_sensitive, needle): parent-level outcome}, LRU-bounded.
+        # not thread-safe: one matcher per run_search, used from one thread
+        self._parent_cache: OrderedDict[str, dict[tuple[bool, str], tuple]] = OrderedDict()
 
     def supports(self, path: Path) -> bool:
         return True
@@ -72,6 +78,7 @@ class FilenameMatcher(Matcher):
         name = path.name
         stem = path.stem
         parent_text = str(path.parent)
+        parent_slots = self._parent_slots(parent_text)
         modified = entry.modified
         size = entry.size_bytes
         matches: list[Match] = []
@@ -80,10 +87,8 @@ class FilenameMatcher(Matcher):
             cs = query.case_sensitive
             name_cmp = name if cs else name.casefold()
             stem_cmp = stem if cs else stem.casefold()
-            parent_cmp = parent_text if cs else parent_text.casefold()
             normalized_name: str | None = None
             normalized_stem: str | None = None
-            normalized_parent: str | None = None
             for needle in query.needles:
                 needle_cmp = needle if cs else needle.casefold()
                 is_identifier = _looks_like_identifier_cached(needle)
@@ -140,23 +145,16 @@ class FilenameMatcher(Matcher):
                     )
                     continue
 
-                if whole_word_pattern is not None:
-                    parent_matches = whole_word_pattern.search(parent_text) is not None
-                else:
-                    parent_matches = needle_cmp in parent_cmp
-                    if (
-                        not parent_matches
-                        and is_identifier
-                        and _could_contain_identifier(parent_cmp, normalized_needle)
-                    ):
-                        if normalized_parent is None:
-                            normalized_parent = _normalize_identifier_cached(parent_text, cs)
-                        parent_matches = normalized_needle in normalized_parent
+                key = (cs, needle)
+                outcome = parent_slots.get(key)
+                if outcome is None:
+                    outcome = parent_slots[key] = self._parent_outcome(
+                        parent_text, path, needle, cs, is_identifier,
+                        normalized_needle, whole_word_pattern,
+                    )
+                parent_matches, folder_location, folder_prefix = outcome
 
                 if parent_matches:
-                    folder_location = _matching_folder(
-                        path, needle, case_sensitive=cs, pattern=whole_word_pattern
-                    )
                     matches.append(
                         Match(
                             path=path,
@@ -210,16 +208,6 @@ class FilenameMatcher(Matcher):
                         )
                     )
                     continue
-                folder_prefix = ""
-                if prefix_anchor in parent_cmp:
-                    folder_prefix = _qualifying_prefix(
-                        parent_text,
-                        needle,
-                        case_sensitive=query.case_sensitive,
-                        known_identifier=True,
-                        min_chars=self._min_prefix_chars,
-                        min_ratio=self._min_prefix_ratio,
-                    )
                 if folder_prefix:
                     matches.append(
                         Match(
@@ -237,6 +225,55 @@ class FilenameMatcher(Matcher):
                         )
                     )
         return matches
+
+    def _parent_slots(self, parent_text: str) -> dict[tuple[bool, str], tuple]:
+        """Per-parent outcome dict, moved to the LRU front on access."""
+        cache = self._parent_cache
+        slots = cache.get(parent_text)
+        if slots is None:
+            slots = cache[parent_text] = {}
+            if len(cache) > _PARENT_CACHE_MAX:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(parent_text)
+        return slots
+
+    def _parent_outcome(
+        self,
+        parent_text: str,
+        path: Path,
+        needle: str,
+        cs: bool,
+        is_identifier: bool,
+        normalized_needle: str,
+        pattern: "re.Pattern[str] | None",
+    ) -> tuple[bool, str, str]:
+        """``(parent_matches, folder_location, folder_prefix)``; depends only on the parent."""
+        parent_cmp = parent_text if cs else parent_text.casefold()
+        if pattern is not None:
+            parent_matches = pattern.search(parent_text) is not None
+        else:
+            needle_cmp = needle if cs else needle.casefold()
+            parent_matches = needle_cmp in parent_cmp
+            if (
+                not parent_matches
+                and is_identifier
+                and _could_contain_identifier(parent_cmp, normalized_needle)
+            ):
+                parent_matches = normalized_needle in _normalize_identifier_cached(parent_text, cs)
+        if parent_matches:
+            return True, _matching_folder(path, needle, case_sensitive=cs, pattern=pattern), ""
+        folder_prefix = ""
+        if is_identifier and self._allow_partial and normalized_needle[0] in parent_cmp:
+            folder_prefix = _qualifying_prefix(
+                parent_text,
+                needle,
+                case_sensitive=cs,
+                known_identifier=True,
+                min_chars=self._min_prefix_chars,
+                min_ratio=self._min_prefix_ratio,
+            )
+        return False, "", folder_prefix
 
 
 @lru_cache(maxsize=4096)

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import logging
 import multiprocessing.process
+import ntpath
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -22,6 +24,7 @@ from .config import (
     DEFAULT_MAX_SIZE_BYTES,
     DEFAULT_SCAN_WORKERS,
     DEFAULT_WORKERS,
+    LOCAL_SCAN_WORKERS,
     LOGGER_NAME,
     MatchStrictness,
 )
@@ -117,6 +120,8 @@ def _await_done(
     pending: dict[Future[list[Match]], Path], should_cancel: CancelCallback | None
 ) -> set[Future[list[Match]]] | None:
     """Block until at least one read finishes; ``None`` if cancelled meanwhile."""
+    if not pending:  # wait() on an empty set returns at once; don't spin on it
+        return set()
     while True:
         if should_cancel is not None and should_cancel():
             return None
@@ -220,7 +225,7 @@ def run_search(
     max_size_bytes: int = DEFAULT_MAX_SIZE_BYTES,
     max_content_bytes: int = DEFAULT_MAX_CONTENT_BYTES,
     workers: int = DEFAULT_WORKERS,
-    scan_workers: int = DEFAULT_SCAN_WORKERS,
+    scan_workers: int | None = None,
     processes: int = 0,
     top: int | None = None,
     show_progress: bool = True,  # ignored: kept for API compatibility; bars live in cli.py
@@ -253,8 +258,8 @@ def run_search(
     that many worker *processes* instead, bypassing the GIL to use every core --
     a win when parsing dominates (local disks, or Excel/Word-heavy scans whose
     pure-Python parsers cannot run in parallel across threads). ``processes``
-    takes precedence over ``workers`` when both are given. In that mode the parent
-    reads file bytes on ``workers`` threads and only parsing runs in the processes.
+    takes precedence over ``workers`` when both are given. In that mode each parse
+    worker process reads and parses its own files; the threads only wait on them.
 
     If ``on_progress`` is given it is called with a :class:`SearchProgress` during
     traversal (phase ``"scanning"``, total unknown) and, when ``content`` is set,
@@ -355,7 +360,7 @@ def run_search(
                         )
                     elif parse_pool is not None:
                         future = pool.submit(
-                            _read_then_parse, entry, query_list, parse_pool, gate
+                            _parse_in_pool, entry, query_list, parse_pool, gate
                         )
                     else:
                         future = pool.submit(_content_match, entry, query_list)
@@ -413,8 +418,9 @@ def run_search(
 #: could exhaust RAM and crash the app. This budget bounds that: the many small
 #: files still read fully in parallel, while large reads queue so peak memory
 #: stays on the order of a few hundred MB regardless of the worker count. (Parser
-#: overhead means the true peak is a small multiple of this.) In process mode the
-#: parent holds it for the bytes it reads; parse workers never reserve.
+#: overhead means the true peak is a small multiple of this.) In process mode each
+#: parse worker reserves against its own copy of this budget; a worker parses one
+#: file at a time, so it holds at most one file's bytes.
 _READ_BUDGET_BYTES = 512 * 1024 * 1024  # 512 MB
 
 
@@ -462,40 +468,33 @@ def _read_bytes(entry: FileEntry) -> bytes | None:
         return None
 
 
-def _read_then_parse(
+def _parse_in_pool(
     entry: FileEntry,
     queries: Sequence[SearchQuery],
     parse_pool: ProcessPoolExecutor,
     gate: _ParseGate | None = None,
 ) -> list[Match]:
-    """Process mode: read bytes in the parent, then parse them in ``parse_pool``.
+    """Process mode: a parse worker reads and parses the file; this thread only waits.
 
-    The budget is reserved before the read and held until the parse returns, so
-    bytes read but not yet parsed are bounded by :data:`_read_budget`. If a parse
-    worker crashes, the file is parsed in-thread and the rest of the search follows.
+    (The T2.3 read-in-parent split was reverted after an A/B showed < 10% gain.)
+    If a parse worker crashes, the file is parsed in-thread and the rest of the
+    search follows.
     """
     gate = gate or _ParseGate()
-    reserved = _read_budget.reserve(entry.size_bytes)
-    try:
-        data = _read_bytes(entry)
-        if data is None:
-            return []
-        if not gate.degraded.is_set():
-            try:
-                with gate.lock:
-                    if gate.closed.is_set():
-                        return []
-                    future = parse_pool.submit(_content_match, entry, queries, data)
-                return future.result()
-            except BrokenProcessPool:
+    if not gate.degraded.is_set():
+        try:
+            with gate.lock:
                 if gate.closed.is_set():
                     return []
-                gate.degrade()
-        if gate.closed.is_set():
-            return []
-        return _content_match(entry, queries, data)
-    finally:
-        _read_budget.release(reserved)
+                future = parse_pool.submit(_content_match, entry, queries)
+            return future.result()
+        except BrokenProcessPool:
+            if gate.closed.is_set():
+                return []
+            gate.degrade()
+    if gate.closed.is_set():
+        return []
+    return _content_match(entry, queries)
 
 
 def _content_match(
@@ -504,8 +503,8 @@ def _content_match(
     """Content-match one file; top-level (picklable) so it runs in a thread *or*
     a spawned worker process (see ``run_search(processes=...)``).
 
-    ``data`` is given in process mode, where the parent already read and
-    budgeted the bytes; otherwise the matcher reads the file under the budget.
+    ``data`` optionally carries bytes the caller already read and budgeted; the
+    engine passes none, so the matcher reads the file under the budget.
 
     The matcher is re-derived inside the worker rather than sent across the
     process boundary, so only the picklable ``FileEntry`` and queries travel in
@@ -558,7 +557,7 @@ def _extract_segments_in_pool(
     return _extract_segments_task(entry, data)
 
 
-_HIT_COPIES = 3  # decoded-size multiple reserved for a cached hit; see _index_task
+_HIT_COPIES = 3  # reserved multiple of a cached hit's decoded-size bound; see _index_task
 
 
 def _index_task(
@@ -574,16 +573,26 @@ def _index_task(
     matcher = matcher_for(entry.path)
     if matcher is None:
         return []
-    doc = index.lookup(entry)
-    if doc is not None:
-        # Text, its casefold copy and the segment slices are each about one decoded copy.
-        reserved = _read_budget.reserve(_HIT_COPIES * doc.text_bytes)
+    pending = index.probe(entry)
+    if pending is not None:
+        # Reserve before the text is inflated: the bound comes from the cached lengths,
+        # so the inflate is budgeted too. Text, its casefold copy and the segment slices
+        # are each about one decoded copy, hence _HIT_COPIES.
+        reserved = _read_budget.reserve(_HIT_COPIES * pending.decoded_bound)
         try:
-            if not doc.might_match(queries):
-                return []
-            cached = doc.segments()
-            if cached is not None:
-                return matcher.match_segments(entry, queries, cached)
+            doc = pending.load()
+            if doc is not None:
+                # The bound is about 4x the text for ASCII; give back the surplus now that
+                # the real decoded size is known. The finally releases only what is left.
+                target = _HIT_COPIES * doc.text_bytes
+                if target < reserved:
+                    _read_budget.release(reserved - target)
+                    reserved = target
+                if not doc.might_match(queries):
+                    return []
+                cached = doc.segments()
+                if cached is not None:
+                    return matcher.match_segments(entry, queries, cached)
         finally:
             _read_budget.release(reserved)
     reserved = _read_budget.reserve(entry.size_bytes)
@@ -609,13 +618,49 @@ def _iter_all_files(
     *,
     max_size_bytes: int,
     extensions: frozenset[str] | None,
-    scan_workers: int,
+    scan_workers: int | None,
 ) -> Iterator[FileEntry]:
-    """Chain :func:`iter_files` across every root into one lazy stream."""
+    """Chain :func:`iter_files` across every root into one lazy stream.
+
+    ``scan_workers=None`` resolves per root (see :func:`_scan_workers_for`).
+    """
     for root in roots:
         yield from iter_files(
             root,
             max_size_bytes=max_size_bytes,
             extensions=extensions,
-            scan_workers=scan_workers,
+            scan_workers=(
+                scan_workers if scan_workers is not None else _scan_workers_for(root)
+            ),
         )
+
+
+_DRIVE_FIXED = 3  # GetDriveTypeW: a local hard disk (remote = 4, removable = 2, ...)
+
+
+def _drive_type(drive_root: str) -> int:
+    """Windows ``GetDriveTypeW`` for a drive root such as ``C:\\``; 0 (unknown) on error."""
+    try:
+        import ctypes  # Windows-only; only reached when sys.platform == "win32"
+
+        return int(ctypes.windll.kernel32.GetDriveTypeW(drive_root))
+    except (AttributeError, OSError, ValueError):
+        return 0
+
+
+def _scan_workers_for(root: Path) -> int:
+    """Default directory-scan threads for one root (used when the caller passed none).
+
+    Local fixed disks are served best by a few threads: directory listings there
+    are CPU/cache bound, and 24 threads measured ~2.4x slower than 1. Network
+    (UNC and mapped remote drives) and unknown drives keep the high default, which
+    hides per-directory round-trip latency. Non-Windows keeps the default.
+    """
+    if sys.platform != "win32":
+        return DEFAULT_SCAN_WORKERS
+    drive = ntpath.splitdrive(ntpath.abspath(os.fspath(root)))[0]
+    if len(drive) != 2 or drive[1] != ":":  # UNC (\\server\share) or \\?\ path: remote
+        return DEFAULT_SCAN_WORKERS
+    if _drive_type(drive + "\\") == _DRIVE_FIXED:
+        return LOCAL_SCAN_WORKERS
+    return DEFAULT_SCAN_WORKERS

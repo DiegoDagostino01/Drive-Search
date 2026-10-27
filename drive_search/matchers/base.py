@@ -9,7 +9,9 @@ from __future__ import annotations
 import logging
 import re
 from abc import ABC, abstractmethod
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator, Sequence
+from itertools import accumulate
 from pathlib import Path
 
 from ..config import (
@@ -107,6 +109,27 @@ def build_snippet(
     prefix = "\u2026" if lo > 0 else ""
     suffix = "\u2026" if hi < len(text) else ""
     return f"{prefix}{snippet}{suffix}"
+
+
+def _fold_offsets(text: str) -> list[int]:
+    """Cumulative casefolded length before each character of ``text``.
+
+    ``offsets[i]`` is where character ``i`` starts inside ``text.casefold()``, and
+    ``offsets[len(text)]`` is the total folded length. ``str.casefold`` maps each code
+    point independently, so the per-character sum is exact. Only needed when the
+    folded length differs from the original length (``ß`` -> ``ss``, ``İ`` -> ``i̇``).
+    """
+    return [0, *accumulate(len(ch.casefold()) for ch in text)]
+
+
+def _original_span(offsets: list[int], f_start: int, f_end: int) -> tuple[int, int]:
+    """Map a ``[f_start, f_end)`` span of the folded text to ``[lo, hi)`` in the original.
+
+    ``lo`` is the character whose folded run contains ``f_start``. ``hi`` is the first
+    character whose folded run starts at or after ``f_end``, so a span ending inside an
+    expansion still covers the whole original character.
+    """
+    return bisect_right(offsets, f_start) - 1, bisect_left(offsets, f_end)
 
 
 class Matcher(ABC):
@@ -217,27 +240,42 @@ class ContentMatcher(Matcher):
             if not text:
                 continue
             folded_text: str | None = None  # built lazily, at most once per segment
+            folded_drift: bool | None = None  # len(folded) != len(text); set on first hit
+            offsets: list[int] | None = None  # built lazily, only on a length-changing fold
             capped = False
             for slot, needle, folded_needle, case_sensitive, raw in active:
                 if case_sensitive:
                     if needle not in text:
                         continue
                     indices = _find_all(text, needle)
+                    drift = False  # indices already address the original text
                 else:
                     if folded_text is None:
                         folded_text = text.casefold()
                     if folded_needle not in folded_text:
                         continue
                     indices = _find_all(folded_text, folded_needle)
+                    # Computed on the first hit only; segments without the needle never pay.
+                    if folded_drift is None:
+                        folded_drift = len(folded_text) != len(text)
+                    drift = folded_drift
                 for idx in indices:
                     if counts[slot] >= cap:
                         break
+                    if drift:
+                        # ``idx`` addresses the casefolded text; map it back to ``text``.
+                        if offsets is None:
+                            offsets = _fold_offsets(text)
+                        lo, hi = _original_span(offsets, idx, idx + len(folded_needle))
+                        snippet = build_snippet(text, lo, hi - lo)
+                    else:
+                        snippet = build_snippet(text, idx, len(needle))
                     matches.append(
                         Match(
                             path=entry.path,
                             match_type="content",
                             score=SCORE_CONTENT_PER_OCCURRENCE,
-                            snippet=build_snippet(text, idx, len(needle)),
+                            snippet=snippet,
                             location=location,
                             modified=modified,
                             size_bytes=size,

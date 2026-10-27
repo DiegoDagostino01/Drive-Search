@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "drive-search"
-version = "1.0.3"
+version = "1.1.0"
 description = "Recursively search local or mapped network drives by filename and file content, ranked and exportable."
 readme = "README.md"
 requires-python = ">=3.11"

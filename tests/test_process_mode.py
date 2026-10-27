@@ -26,10 +26,17 @@ from drive_search.models import parse_query
 _real_content_match = main._content_match
 
 
-def _content_match_requiring_bytes(entry, queries, data=None):  # type: ignore[no-untyped-def]
-    """Child-side stand-in: fails unless the parent handed over the bytes."""
-    if data is None:
-        raise RuntimeError("child was not given bytes")
+def _content_match_unreadable_in_child(entry, queries, data=None):  # type: ignore[no-untyped-def]
+    """Child-side stand-in: an unreadable file fails inside the worker, as a read error would."""
+    if entry.path.name == "bad.txt" and multiprocessing.parent_process() is not None:
+        raise PermissionError(13, "Access is denied", str(entry.path))
+    return _real_content_match(entry, queries, data)
+
+
+def _content_match_sleeping_in_child(entry, queries, data=None):  # type: ignore[no-untyped-def]
+    """Child-side stand-in: a slow parse, so a cancel lands while work is in flight."""
+    if multiprocessing.parent_process() is not None:
+        time.sleep(1.0)
     return _real_content_match(entry, queries, data)
 
 
@@ -139,31 +146,42 @@ class ProcessPoolModeTests(unittest.TestCase):
         self.assertLess(returned - cancelled_at[0], 3.0)
         self.assertEqual(self._leftover_children(), [])
 
-    def test_children_receive_bytes_instead_of_reading_files(self) -> None:
-        query = parse_query("reprime")
-        threaded = run_search(query, root=self.root, content=True, show_progress=False)
-        with mock.patch.object(main, "_content_match", _content_match_requiring_bytes):
-            processed = run_search(
-                query, root=self.root, content=True, show_progress=False, processes=2
-            )
-        # A child without bytes raises, which drops its matches and fails this check.
-        self.assertEqual(
-            sorted(str(m.path) for m in threaded),
-            sorted(str(m.path) for m in processed),
-        )
+    def test_cancel_during_reads_returns_promptly_and_leaves_nothing_running(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(40):
+                (Path(tmp) / f"doc{i:02}.txt").write_text("reprime", encoding="utf-8")
+
+            cancelled_at: list[float] = []
+
+            def should_cancel() -> bool:
+                if not cancelled_at and self._new_children():
+                    cancelled_at.append(time.monotonic())
+                return bool(cancelled_at)
+
+            threads_before = threading.active_count()
+            with mock.patch.object(main, "_content_match", _content_match_sleeping_in_child):
+                run_search(
+                    parse_query("reprime"),
+                    root=Path(tmp),
+                    content=True,
+                    show_progress=False,
+                    processes=2,
+                    should_cancel=should_cancel,
+                )
+            returned = time.monotonic()
+            deadline = returned + 3.0
+            while threading.active_count() > threads_before and time.monotonic() < deadline:
+                time.sleep(0.05)
+        self.assertTrue(cancelled_at, "cancel was never triggered")
+        self.assertLess(returned - cancelled_at[0], 3.0)
+        self.assertEqual(self._leftover_children(), [])
+        self.assertLessEqual(threading.active_count(), threads_before)
 
     def test_unreadable_file_is_skipped_with_one_warning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "good.txt").write_text("reprime", encoding="utf-8")
             (Path(tmp) / "bad.txt").write_text("reprime", encoding="utf-8")
-            real_open = open
-
-            def flaky_open(path, *args, **kwargs):  # type: ignore[no-untyped-def]
-                if "bad.txt" in str(path):
-                    raise PermissionError(13, "Access is denied", str(path))
-                return real_open(path, *args, **kwargs)
-
-            with mock.patch.object(main, "open", flaky_open, create=True), \
+            with mock.patch.object(main, "_content_match", _content_match_unreadable_in_child), \
                     self.assertLogs(main.logger, level="WARNING") as logs:
                 results = run_search(
                     parse_query("reprime"),
@@ -194,42 +212,6 @@ class ProcessPoolModeTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertFalse([r for r in logs.records if r.levelno == logging.WARNING])
         self.assertEqual(self._leftover_children(), [])
-
-    def test_cancel_during_reads_returns_promptly_and_leaves_nothing_running(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            for i in range(40):
-                (Path(tmp) / f"doc{i:02}.txt").write_text("reprime", encoding="utf-8")
-            real_read = main._read_bytes
-
-            def slow_read(entry):  # type: ignore[no-untyped-def]
-                time.sleep(1.0)
-                return real_read(entry)
-
-            cancelled_at: list[float] = []
-
-            def should_cancel() -> bool:
-                if not cancelled_at and self._new_children():
-                    cancelled_at.append(time.monotonic())
-                return bool(cancelled_at)
-
-            threads_before = threading.active_count()
-            with mock.patch.object(main, "_read_bytes", slow_read):
-                run_search(
-                    parse_query("reprime"),
-                    root=Path(tmp),
-                    content=True,
-                    show_progress=False,
-                    processes=2,
-                    should_cancel=should_cancel,
-                )
-            returned = time.monotonic()
-            deadline = returned + 3.0
-            while threading.active_count() > threads_before and time.monotonic() < deadline:
-                time.sleep(0.05)
-        self.assertTrue(cancelled_at, "cancel was never triggered")
-        self.assertLess(returned - cancelled_at[0], 3.0)
-        self.assertEqual(self._leftover_children(), [])
-        self.assertLessEqual(threading.active_count(), threads_before)
 
     def test_process_mode_matches_thread_mode_on_mixed_formats(self) -> None:
         make_pdf(self.root / "manual.pdf")

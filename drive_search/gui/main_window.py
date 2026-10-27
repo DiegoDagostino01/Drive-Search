@@ -96,7 +96,10 @@ class _IndexStatsJob(QRunnable):
         except Exception:
             logger.exception("Reading index statistics failed")
             stats = None
-        self._signals.loaded.emit(self._token, stats)
+        try:
+            self._signals.loaded.emit(self._token, stats)
+        except RuntimeError:  # window and its signals object were deleted mid-read
+            pass
 
 
 class _CheckableMenu(QMenu):
@@ -131,6 +134,7 @@ class MainWindow(QMainWindow):
         self._viewmodel = SearchViewModel()
         self._worker: SearchWorker | None = None
         self._awake_held = False
+        self._close_pending = False  # set while closeEvent waits for the worker
         self._outcome = SearchOutcome()
         self._reading_start: float | None = None
         self._reading_base = 0
@@ -146,6 +150,8 @@ class MainWindow(QMainWindow):
         self._seen_paths: set[Path] = set()
         self._busy = False
         self._stats_token = 0
+        self._stats_signals = _IndexStatsSignals(self)  # reused across refreshes
+        self._stats_signals.loaded.connect(self._on_index_stats_loaded)
         self._tick_timer = QTimer(self)
         self._tick_timer.setInterval(1000)
         self._tick_timer.timeout.connect(self._refresh_status)
@@ -429,10 +435,8 @@ class MainWindow(QMainWindow):
     def _refresh_index_stats(self) -> None:
         self._stats_token += 1
         self._index_stats_action.setText("Loading\u2026")
-        signals = _IndexStatsSignals()
-        signals.loaded.connect(self._on_index_stats_loaded)
         QThreadPool.globalInstance().start(
-            _IndexStatsJob(self._viewmodel, self._stats_token, signals)
+            _IndexStatsJob(self._viewmodel, self._stats_token, self._stats_signals)
         )
 
     def _on_index_stats_loaded(self, token: int, stats: IndexStats | None) -> None:
@@ -543,8 +547,9 @@ class MainWindow(QMainWindow):
         ]
 
     def _on_search(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            return
+        busy = self._worker is not None and self._worker.isRunning()
+        if self._close_pending or busy:
+            return  # no new search while a close is waiting for the worker
         request = SearchRequest(
             directories=self._selected_folders(),
             query=self.query_edit.text(),
@@ -557,6 +562,7 @@ class MainWindow(QMainWindow):
         self._set_busy(True)
         self.stop_button.setEnabled(True)
         self._reading_start = None
+        self._reading_base = 0
         self._search_start = time.monotonic()
         self._phase = "scanning"
         self._processed = 0
@@ -790,12 +796,22 @@ class MainWindow(QMainWindow):
             self._elide_current_path()
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        # Stop an in-flight search and wait briefly so the worker thread is not
-        # destroyed while still running.
+        # Stop an in-flight search and wait briefly. If the worker is still running
+        # (destroying a running QThread crashes), keep the window open and close
+        # once it finishes.
         if self._worker is not None and self._worker.isRunning():
+            if self._close_pending:  # already waiting; don't block the UI again
+                event.ignore()
+                return
             self._worker.stop()
             if not self._worker.wait(5000):
-                logger.warning("Search worker still running 5 s after stop; closing anyway")
+                logger.warning(
+                    "Search worker still running 5 s after stop; closing when it finishes"
+                )
+                self._close_pending = True
+                self._worker.finished.connect(self.close)
+                event.ignore()
+                return
         self._release_wake_lock()
         MainWindow._windows.discard(self)
         super().closeEvent(event)

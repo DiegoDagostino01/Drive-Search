@@ -25,7 +25,7 @@ from drive_search.gui.app import (
     _ensure_visible_platform,
     _place_on_primary_screen,
 )
-from drive_search.gui.main_window import _LIVE_ROW_CAP, MainWindow
+from drive_search.gui.main_window import _LIVE_ROW_CAP, MainWindow, _IndexStatsJob
 from drive_search.gui.viewmodel import SearchViewModel
 from drive_search.index import IndexStats
 from drive_search.models import Match, SearchProgress
@@ -50,7 +50,10 @@ class MainWindowPlacementTests(unittest.TestCase):
         return overlap.width(), overlap.height()
 
     def test_window_closes_cleanly(self) -> None:
-        self.assertTrue(True)  # setUp/tearDown already exercised MainWindow
+        self.assertTrue(self.window.isVisible())  # setUp showed the window
+        self.assertIn(self.window, MainWindow._windows)
+        self.assertTrue(self.window.close())
+        self.assertNotIn(self.window, MainWindow._windows)
 
     def test_off_screen_window_is_moved_back_onto_primary(self) -> None:
         """A restored position on a disconnected monitor must be re-centered."""
@@ -204,6 +207,15 @@ class ReadingEtaTests(unittest.TestCase):
         self.assertIn("about 15s left", self.window.status_label.text())
         self.assertEqual(self.window.progress_bar.value(), 2710)
 
+    def test_new_search_resets_reading_base(self) -> None:
+        self.window._reading_base = 2500  # left over from a previous search
+        self.window.folder_list.addItem("C:/data")
+        self.window.query_edit.setText("reprime")
+        with mock.patch("drive_search.gui.main_window.SearchWorker"):
+            with mock.patch("drive_search.gui.main_window.KEEP_AWAKE"):
+                self.window._on_search()
+        self.assertEqual(self.window._reading_base, 0)
+
 
 class CloseEventWorkerTests(unittest.TestCase):
     """Closing waits up to 5 s for the worker and warns instead of hanging."""
@@ -224,6 +236,33 @@ class CloseEventWorkerTests(unittest.TestCase):
             self.window.close()
         worker.stop.assert_called_once()
         worker.wait.assert_called_once_with(5000)
+        self.window._worker = None  # let tearDown close the window
+
+    def test_close_is_ignored_until_worker_finishes(self) -> None:
+        worker = mock.Mock()
+        worker.isRunning.return_value = True
+        worker.wait.return_value = False
+        self.window._worker = worker
+        with self.assertLogs("drive_search.gui.main_window", level="WARNING"):
+            self.assertFalse(self.window.close())
+        self.assertFalse(self.window.close())  # repeat: no second wait or connect
+        worker.wait.assert_called_once_with(5000)
+        worker.finished.connect.assert_called_once()
+        self.assertIn(self.window, MainWindow._windows)
+
+        # Worker finishes: _on_completed clears _worker, then the queued close runs.
+        worker.isRunning.return_value = False
+        self.window._worker = None
+        worker.finished.connect.call_args.args[0]()
+        self.assertNotIn(self.window, MainWindow._windows)
+
+    def test_search_is_blocked_while_close_is_pending(self) -> None:
+        self.window._close_pending = True
+        self.window.folder_list.addItem("C:/data")
+        self.window.query_edit.setText("reprime")
+        with mock.patch("drive_search.gui.main_window.SearchWorker") as worker:
+            self.window._on_search()
+        worker.assert_not_called()
 
 
 class SpawnChildImportTests(unittest.TestCase):
@@ -377,6 +416,12 @@ class ContentIndexControlTests(unittest.TestCase):
         self.window.close()
         QThreadPool.globalInstance().waitForDone(5000)
         QApplication.processEvents()
+
+    def test_stats_job_tolerates_deleted_signals(self) -> None:
+        signals = mock.Mock()
+        signals.loaded.emit.side_effect = RuntimeError("Signal source has been deleted")
+        _IndexStatsJob(self.window._viewmodel, 1, signals).run()  # must not raise
+        signals.loaded.emit.assert_called_once()
 
     def test_index_button_disabled_while_searching(self) -> None:
         self.window._set_busy(True)

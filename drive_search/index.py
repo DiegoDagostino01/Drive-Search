@@ -35,6 +35,12 @@ Segment = tuple[str, str]
 _FLUSH_TOUCHES_AT = 512
 _EVICT_TARGET_RATIO = 0.9  # hysteresis: evict down to 90% of the cap, not just under it
 _MAX_DECODED_BYTES = 64 * 1024 * 1024  # per-file decoded cap; hits reserve a multiple of it on the read budget
+# UTF-8 (and ``surrogatepass``) never spends more than 4 bytes per code point. The stored
+# segment lengths count code points, so this turns them into a safe decoded-size bound.
+_MAX_UTF8_BYTES_PER_CODE_POINT = 4
+# Honest lengths are 4 bytes per segment. A larger blob is a miss, never inflated past this,
+# and ``_encode`` refuses to store one (or the row would miss on every search).
+_MAX_LENGTHS_BYTES = 16 * 1024 * 1024
 _CORRUPT_HINT = "run with --clear-index or use 'Clear index' in the app"
 _IN_USE_MESSAGE = "The index is in use by another search. Close other searches and try again."
 
@@ -165,9 +171,12 @@ def _encode(segments: Sequence[Segment]) -> tuple[bytes, bytes, bytes]:
     text_payload = "".join(texts).encode("utf-8", "surrogatepass")
     if len(text_payload) > _MAX_DECODED_BYTES:
         raise _LimitExceeded(f"{len(text_payload)} bytes of text")
+    lengths_payload = lengths.tobytes()
+    if len(lengths_payload) > _MAX_LENGTHS_BYTES:
+        raise _LimitExceeded(f"{len(lengths_payload)} bytes of segment lengths")
     return (
         zlib.compress(text_payload, 6),
-        zlib.compress(lengths.tobytes(), 6),
+        zlib.compress(lengths_payload, 6),
         zlib.compress(json.dumps(locations).encode("ascii"), 6),
     )
 
@@ -200,12 +209,15 @@ class CachedDoc:
         locations_blob: bytes,
         budget_left: int,
         on_corrupt: Callable[[BaseException], None],
+        *,
+        lengths: array[int] | None = None,  # already parsed by PendingDoc; then budget_left excludes them
     ) -> None:
         self.text = text
-        self.text_bytes = text_bytes  # decoded UTF-8 size, used for the read budget
+        self.text_bytes = text_bytes  # decoded UTF-8 size
         self._lengths_blob = lengths_blob
         self._locations_blob = locations_blob
-        self._budget = budget_left  # decode bytes left across all blobs of this file
+        self._lengths = lengths
+        self._budget = budget_left  # decode bytes left across the blobs still to inflate
         self._on_corrupt = on_corrupt
         self._folded: str | None = None
 
@@ -228,7 +240,10 @@ class CachedDoc:
     def segments(self) -> list[Segment] | None:
         """Rebuild the exact segment list; ``None`` (row dropped) if the metadata is corrupt."""
         try:
-            lengths = _parse_lengths(self._take(self._lengths_blob))
+            if self._lengths is None:
+                lengths = _parse_lengths(self._take(self._lengths_blob))
+            else:
+                lengths = self._lengths
             locations = _parse_locations(self._take(self._locations_blob))
         except _LimitExceeded:
             return None  # over the per-file budget: miss, keep the row
@@ -249,6 +264,65 @@ class CachedDoc:
         payload = _inflate(blob, self._budget)
         self._budget -= len(payload)
         return payload
+
+
+class PendingDoc:
+    """A cached row with its lengths decoded and its text blob still compressed.
+
+    ``decoded_bound`` is an upper bound on the decoded text size. A caller reserves
+    budget for it, then calls :meth:`load`, which inflates the text under that bound.
+    """
+
+    def __init__(
+        self,
+        index: ContentIndex,
+        key: str,
+        blobs: tuple[bytes, bytes, bytes],
+        stored: int,
+        lengths: array[int],
+        lengths_bytes: int,
+    ) -> None:
+        self._index = index
+        self._key = key
+        self._blobs = blobs  # (text, lengths, locations), as stored
+        self._stored = stored
+        self._lengths = lengths
+        self._lengths_bytes = lengths_bytes  # decoded size of the lengths blob, charged to the file budget
+        self._code_points = sum(lengths)
+        self.decoded_bound = min(_MAX_DECODED_BYTES, _MAX_UTF8_BYTES_PER_CODE_POINT * self._code_points)
+
+    def load(self) -> CachedDoc | None:
+        """Inflate the text, never past ``decoded_bound``. ``None`` is a miss or a dropped corrupt row."""
+        text_blob, lengths_blob, locations_blob = self._blobs
+        bound = self.decoded_bound
+        try:
+            # The limit is the reserved bound, so the inflate can never exceed the reservation.
+            payload = _inflate(text_blob, max(bound, 1))
+            text = payload.decode("utf-8", "surrogatepass")
+        except _LimitExceeded:
+            if bound < _MAX_DECODED_BYTES:
+                # Honest rows never inflate past their own bound, so this row is corrupt.
+                self._drop(ValueError("text is longer than its segment lengths allow"))
+            return None  # otherwise over the decode cap: miss, keep the row
+        except (zlib.error, ValueError, TypeError) as exc:
+            self._drop(exc)
+            return None
+        if len(text) != self._code_points:
+            self._drop(ValueError("segment metadata does not match the text"))
+            return None
+        self._index._touch(self._key)
+        return CachedDoc(
+            text,
+            len(payload),
+            lengths_blob,
+            locations_blob,
+            _MAX_DECODED_BYTES - len(payload) - self._lengths_bytes,
+            on_corrupt=self._drop,
+            lengths=self._lengths,
+        )
+
+    def _drop(self, exc: BaseException) -> None:
+        self._index._drop_corrupt(self._key, self._blobs, self._stored, exc)
 
 
 class ContentIndex:
@@ -272,8 +346,12 @@ class ContentIndex:
 
     # -- public API -------------------------------------------------------
 
-    def lookup(self, entry: FileEntry) -> CachedDoc | None:
-        """Return the cached file when (size, mtime, extractor) match; decodes only the text."""
+    def probe(self, entry: FileEntry) -> PendingDoc | None:
+        """Validate the row and decode only its segment lengths; ``None`` is a miss.
+
+        The text stays compressed. Budget-aware callers reserve ``pending.decoded_bound``
+        and then call :meth:`PendingDoc.load`, so the text is never inflated unbudgeted.
+        """
         key = _key(entry.path)
         with self._lock:
             conn = self._connection()
@@ -292,29 +370,30 @@ class ContentIndex:
             return None
         if row[2] != EXTRACTOR_VERSION:
             return None
-        text_blob, lengths_blob, locations_blob, stored = row[3], row[4], row[5], row[6]
-        blobs = (text_blob, lengths_blob, locations_blob)
+        blobs = (row[3], row[4], row[5])
+        stored = row[6]
         try:
-            payload = _inflate(text_blob, _MAX_DECODED_BYTES)
-            text = payload.decode("utf-8", "surrogatepass")
+            lengths_payload = _inflate(row[4], _MAX_LENGTHS_BYTES)
+            lengths = _parse_lengths(lengths_payload)
         except _LimitExceeded:
             return None  # over the decode cap: miss, keep the row
         except (zlib.error, ValueError, TypeError) as exc:
             self._drop_corrupt(key, blobs, stored, exc)
             return None
+        return PendingDoc(self, key, blobs, stored, lengths, len(lengths_payload))
+
+    def lookup(self, entry: FileEntry) -> CachedDoc | None:
+        """Return the cached file when (size, mtime, extractor) match, with its text decoded."""
+        pending = self.probe(entry)
+        return None if pending is None else pending.load()
+
+    def _touch(self, key: str) -> None:
+        """Record a ``last_used`` update; flush the pending batch once it is large enough."""
         with self._lock:
             self._touched[key] = time.time()
             batch = self._take_touches() if len(self._touched) >= _FLUSH_TOUCHES_AT else None
         if batch:
             self._write_touches(batch)
-        return CachedDoc(
-            text,
-            len(payload),
-            lengths_blob,
-            locations_blob,
-            _MAX_DECODED_BYTES - len(payload),
-            on_corrupt=lambda exc: self._drop_corrupt(key, blobs, stored, exc),
-        )
 
     def get(self, entry: FileEntry) -> list[Segment] | None:
         """Return cached segments when (size, mtime, extractor) match; otherwise ``None``."""

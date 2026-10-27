@@ -4,7 +4,7 @@ Release-facing changes for **Drive Search**, newest first.
 
 ---
 
-## Unreleased
+## V1.01.00 — 2026-10-27
 
 ### Added
 - **Content index for faster repeat searches.** Tick **Use content index** (or
@@ -23,8 +23,13 @@ Release-facing changes for **Drive Search**, newest first.
   later words were never looked for and the file was dropped (for example,
   `valve pump` missed a procedure mentioning "valve" on every line and "pump"
   once at the end).
-- Repeating a word in a search (`valve valve`) no longer double-counts it in
-  the score.
+- Repeating a word in a search (`valve valve`, or `Pump pump` in a
+  case-insensitive search) no longer double-counts it in the score.
+- Result snippets show the right text when a document contains characters
+  such as `ß` or `İ` before the match (previously the snippet could be shifted
+  and miss the matched word).
+- Closing the window during a search now waits until the search has stopped
+  instead of closing while it is still running.
 - Result evidence now shows a hit for every search word, not just the first.
 - **Stop responds immediately** during content searches instead of waiting for
   in-progress file reads.
@@ -33,8 +38,15 @@ Release-facing changes for **Drive Search**, newest first.
 - The estimated time remaining is accurate when the reading phase begins.
 
 ### Changed
-- **Content search on network drives is about 4.6x faster in the desktop app**
-  (benchmark: 265 s to 54-58 s on a 7,700-file project folder on `T:\`). Content
+- **Filename searches of large network folders are about 20% faster**
+  (benchmark: 90 s to 70 s for ~938,000 files under `T:\Projects`), with
+  identical results. Folder-name matches are now worked out once per folder
+  instead of once per file, and the folder walk does less work per file.
+- Filename searches of local drives use 2 folder-walk threads instead of 24
+  (network drives keep 24); on a 200,000-file local folder this was about 25%
+  faster. `--scan-workers` still overrides it.
+- **Content search on network drives is about 4x faster in the desktop app**
+  (benchmark: 265 s to 55-70 s on a 7,700-file project folder on `T:\`). Content
   searches now parse documents in one background process per CPU core (up to
   16) instead of a single shared Python thread pool. Use `--processes 0` on the
   command line to keep the previous thread-only behaviour. Stopping a search
