@@ -26,25 +26,25 @@ from drive_search.models import parse_query
 _real_content_match = main._content_match
 
 
-def _content_match_unreadable_in_child(entry, queries, data=None):  # type: ignore[no-untyped-def]
+def _content_match_unreadable_in_child(entry, queries):  # type: ignore[no-untyped-def]
     """Child-side stand-in: an unreadable file fails inside the worker, as a read error would."""
     if entry.path.name == "bad.txt" and multiprocessing.parent_process() is not None:
         raise PermissionError(13, "Access is denied", str(entry.path))
-    return _real_content_match(entry, queries, data)
+    return _real_content_match(entry, queries)
 
 
-def _content_match_sleeping_in_child(entry, queries, data=None):  # type: ignore[no-untyped-def]
+def _content_match_sleeping_in_child(entry, queries):  # type: ignore[no-untyped-def]
     """Child-side stand-in: a slow parse, so a cancel lands while work is in flight."""
     if multiprocessing.parent_process() is not None:
         time.sleep(1.0)
-    return _real_content_match(entry, queries, data)
+    return _real_content_match(entry, queries)
 
 
-def _content_match_crashing_in_child(entry, queries, data=None):  # type: ignore[no-untyped-def]
+def _content_match_crashing_in_child(entry, queries):  # type: ignore[no-untyped-def]
     """Child-side stand-in: hard-kills the worker process for ``crash.txt`` only."""
     if entry.path.name == "crash.txt" and multiprocessing.parent_process() is not None:
         os._exit(1)
-    return _real_content_match(entry, queries, data)
+    return _real_content_match(entry, queries)
 
 
 class ProcessPoolModeTests(unittest.TestCase):
@@ -74,10 +74,10 @@ class ProcessPoolModeTests(unittest.TestCase):
     def test_process_mode_matches_thread_mode(self) -> None:
         query = parse_query("reprime")
         threaded = run_search(
-            query, root=self.root, content=True, show_progress=False
+            query, root=self.root, content=True
         )
         processed = run_search(
-            query, root=self.root, content=True, show_progress=False, processes=1
+            query, root=self.root, content=True, processes=1
         )
         self.assertTrue(processed)  # sanity: the pool actually returned matches
         self.assertEqual(
@@ -88,9 +88,9 @@ class ProcessPoolModeTests(unittest.TestCase):
     def test_zero_processes_uses_threads(self) -> None:
         # processes=0 must behave exactly like the default (threaded) path.
         query = parse_query("reprime")
-        default = run_search(query, root=self.root, content=True, show_progress=False)
+        default = run_search(query, root=self.root, content=True)
         explicit = run_search(
-            query, root=self.root, content=True, show_progress=False, processes=0
+            query, root=self.root, content=True, processes=0
         )
         self.assertEqual(
             sorted(str(match.path) for match in default),
@@ -103,7 +103,6 @@ class ProcessPoolModeTests(unittest.TestCase):
                 parse_query("reprime"),
                 root=self.root,
                 content=False,
-                show_progress=False,
                 processes=2,
             )
         pool_cls.assert_not_called()
@@ -116,7 +115,6 @@ class ProcessPoolModeTests(unittest.TestCase):
                     parse_query("reprime"),
                     root=Path(tmp),
                     content=True,
-                    show_progress=False,
                     processes=2,
                 )
         pool_cls.assert_not_called()
@@ -137,7 +135,6 @@ class ProcessPoolModeTests(unittest.TestCase):
                 parse_query("reprime"),
                 root=Path(tmp),
                 content=True,
-                show_progress=False,
                 processes=2,
                 should_cancel=should_cancel,
             )
@@ -164,7 +161,6 @@ class ProcessPoolModeTests(unittest.TestCase):
                     parse_query("reprime"),
                     root=Path(tmp),
                     content=True,
-                    show_progress=False,
                     processes=2,
                     should_cancel=should_cancel,
                 )
@@ -187,7 +183,6 @@ class ProcessPoolModeTests(unittest.TestCase):
                     parse_query("reprime"),
                     root=Path(tmp),
                     content=True,
-                    show_progress=False,
                     processes=1,
                 )
         self.assertEqual([m.path.name for m in results], ["good.txt"])
@@ -204,7 +199,6 @@ class ProcessPoolModeTests(unittest.TestCase):
                     parse_query("reprime"),
                     root=Path(tmp),
                     content=True,
-                    show_progress=False,
                     processes=2,
                 )
         self.assertEqual(sorted(m.path.name for m in results), sorted(names))
@@ -219,9 +213,9 @@ class ProcessPoolModeTests(unittest.TestCase):
         make_xlsx(self.root / "sheet.xlsx")
         make_pptx(self.root / "deck.pptx")
         query = parse_query("reprime")
-        threaded = run_search(query, root=self.root, content=True, show_progress=False)
+        threaded = run_search(query, root=self.root, content=True)
         processed = run_search(
-            query, root=self.root, content=True, show_progress=False, processes=2
+            query, root=self.root, content=True, processes=2
         )
 
         def key(m):  # type: ignore[no-untyped-def]

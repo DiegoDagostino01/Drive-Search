@@ -24,16 +24,8 @@ R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 
 
-class OoxmlPackage(zipfile.ZipFile):
-    """A zip package that counts the decompressed bytes read through ``read_part``."""
-
-    def __init__(self, data: bytes) -> None:
-        super().__init__(io.BytesIO(data))
-        self.bytes_read = 0
-
-
-def open_package(data: bytes) -> OoxmlPackage:
-    return OoxmlPackage(data)
+def open_package(data: bytes) -> zipfile.ZipFile:
+    return zipfile.ZipFile(io.BytesIO(data))
 
 
 def read_part(package: zipfile.ZipFile, name: str) -> bytes:
@@ -43,7 +35,7 @@ def read_part(package: zipfile.ZipFile, name: str) -> bytes:
         raise ValueError(f"part {name!r} exceeds {MAX_PART_BYTES} bytes")
     if info.compress_size and info.file_size / info.compress_size > MAX_COMPRESSION_RATIO:
         raise ValueError(f"part {name!r} has suspicious compression ratio")
-    # Plain ZipFile objects (xlsx) get the counter attached on first use.
+    # Running total of decompressed bytes, kept on the package object itself.
     used = getattr(package, "bytes_read", 0)
     limit = min(MAX_PART_BYTES, MAX_PACKAGE_BYTES - used)
     with package.open(info) as fh:

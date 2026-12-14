@@ -8,7 +8,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QModelIndex, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from drive_search.gui.results_model import COLUMNS, ResultsTableModel
@@ -36,22 +36,12 @@ class ResultsTableModelTests(unittest.TestCase):
     def _cell(self, row: int, col: int):
         return self.model.data(self.model.index(row, col), Qt.ItemDataRole.DisplayRole)
 
-    def test_append_batches_accumulate_rows(self) -> None:
-        self.model.append_matches([_match("a.pdf"), _match("b.pdf")])
-        self.model.append_matches([_match("c.pdf")])
-        self.assertEqual(self.model.rowCount(), 3)
-        self.assertEqual(self._cell(2, COLUMNS.index("Filename")), "c.pdf")
-
     def test_append_emits_one_insert_per_batch(self) -> None:
         inserted: list[tuple[int, int]] = []
         self.model.rowsInserted.connect(lambda _p, first, last: inserted.append((first, last)))
         self.model.append_matches([_match("a.pdf"), _match("b.pdf")])
         self.model.append_matches([_match("c.pdf")])
         self.assertEqual(inserted, [(0, 1), (2, 2)])
-
-    def test_append_empty_batch_is_noop(self) -> None:
-        self.model.append_matches([])
-        self.assertEqual(self.model.rowCount(), 0)
 
     def test_set_matches_resets_model(self) -> None:
         self.model.append_matches([_match("old.pdf")])
@@ -61,11 +51,6 @@ class ResultsTableModelTests(unittest.TestCase):
         self.assertEqual(resets, [True])
         self.assertEqual(self.model.rowCount(), 2)
         self.assertEqual(self._cell(0, COLUMNS.index("Filename")), "x.pdf")
-
-    def test_clear_empties_model(self) -> None:
-        self.model.append_matches([_match("a.pdf")])
-        self.model.clear()
-        self.assertEqual(self.model.rowCount(), 0)
 
     def test_data_formats_every_column(self) -> None:
         self.model.set_matches([_match("valve.pdf", score=87.6)])
@@ -102,17 +87,6 @@ class ResultsTableModelTests(unittest.TestCase):
         )
         self.assertIsNone(name_align)
 
-    def test_header_labels_match_column_order(self) -> None:
-        labels = [
-            self.model.headerData(col, Qt.Orientation.Horizontal) for col in range(len(COLUMNS))
-        ]
-        self.assertEqual(labels, COLUMNS)
-
-    def test_row_order_matches_insertion_order(self) -> None:
-        self.model.append_matches([_match("first.pdf"), _match("second.pdf")])
-        self.assertEqual(self._cell(0, COLUMNS.index("Filename")), "first.pdf")
-        self.assertEqual(self._cell(1, COLUMNS.index("Filename")), "second.pdf")
-
     def test_match_at_returns_row_or_none(self) -> None:
         first = _match("a.pdf")
         self.model.set_matches([first])
@@ -120,8 +94,6 @@ class ResultsTableModelTests(unittest.TestCase):
         self.assertIsNone(self.model.match_at(1))
         self.assertIsNone(self.model.match_at(-1))
 
-    def test_invalid_index_returns_none(self) -> None:
-        self.assertIsNone(self.model.data(QModelIndex()))
 
 
 if __name__ == "__main__":

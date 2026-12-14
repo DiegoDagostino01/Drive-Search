@@ -1,4 +1,4 @@
-"""Content matchers parse from in-memory bytes and read each file exactly once."""
+"""Content matchers: text line splitting, single read per file, corrupt bytes."""
 from __future__ import annotations
 
 import tempfile
@@ -8,9 +8,6 @@ from unittest import mock
 
 from _fixtures import make_docx, make_pdf, make_pptx, make_xlsx
 
-from drive_search.matchers import doc as doc_module
-from drive_search.matchers import ppt as ppt_module
-from drive_search.matchers import xls as xls_module
 from drive_search.matchers.doc import DocMatcher
 from drive_search.matchers.docx import DocxMatcher
 from drive_search.matchers.pdf import PdfMatcher
@@ -76,67 +73,6 @@ class TextLineSplitTests(_TempDirTest):
         self.assertEqual(len(segments), 6)
 
 
-class BytesParityTests(_TempDirTest):
-    def _assert_same_matches(self, matcher, path: Path) -> None:
-        entry = FileEntry.from_path(path)
-        from_disk = matcher.search_all(entry, [_QUERY])
-        self.assertTrue(from_disk, "fixture should produce at least one match")
-        self.assertEqual(
-            matcher.search_all(entry, [_QUERY], data=path.read_bytes()), from_disk
-        )
-
-    def test_text(self) -> None:
-        path = self.dir / "notes.txt"
-        path.write_bytes(b"first\r\nplease reprime the pump\r\nlast\n")
-        self._assert_same_matches(TextMatcher(), path)
-
-    def test_pdf(self) -> None:
-        self._assert_same_matches(PdfMatcher(), make_pdf(self.dir / "manual.pdf"))
-
-    def test_docx(self) -> None:
-        self._assert_same_matches(DocxMatcher(), make_docx(self.dir / "guide.docx"))
-
-    def test_xlsx(self) -> None:
-        self._assert_same_matches(XlsxMatcher(), make_xlsx(self.dir / "book.xlsx"))
-
-    def test_pptx(self) -> None:
-        self._assert_same_matches(PptxMatcher(), make_pptx(self.dir / "deck.pptx"))
-
-    def test_data_argument_replaces_disk_contents(self) -> None:
-        path = self.dir / "stale.txt"
-        path.write_bytes(b"nothing here\n")
-        entry = FileEntry.from_path(path)
-        matches = TextMatcher().search_all(entry, [_QUERY], data=b"reprime from memory\n")
-        self.assertEqual([m.location for m in matches], ["line 1"])
-
-
-class LegacyBytesTests(_TempDirTest):
-    def test_xls_passes_bytes_to_xlrd(self) -> None:
-        path = self.dir / "book.xls"
-        path.write_bytes(b"ignored on disk")
-        book = mock.Mock()
-        book.sheets.return_value = []
-        with mock.patch.object(xls_module.xlrd, "open_workbook", return_value=book) as opener:
-            XlsMatcher().search_all(FileEntry.from_path(path), [_QUERY], data=b"PAYLOAD")
-        self.assertEqual(opener.call_args.kwargs["file_contents"], b"PAYLOAD")
-
-    def test_doc_parses_given_bytes(self) -> None:
-        path = self.dir / "a.doc"
-        path.write_bytes(b"ignored on disk")
-        with mock.patch.object(doc_module, "ole_stream_text", return_value="reprime here") as ole:
-            matches = DocMatcher().search_all(FileEntry.from_path(path), [_QUERY], data=b"PAYLOAD")
-        ole.assert_called_once_with(b"PAYLOAD", "WordDocument")
-        self.assertEqual(matches[0].location, "document body")
-
-    def test_ppt_parses_given_bytes(self) -> None:
-        path = self.dir / "a.ppt"
-        path.write_bytes(b"ignored on disk")
-        with mock.patch.object(ppt_module, "ole_stream_text", return_value="reprime here") as ole:
-            matches = PptMatcher().search_all(FileEntry.from_path(path), [_QUERY], data=b"PAYLOAD")
-        ole.assert_called_once_with(b"PAYLOAD", "PowerPoint Document")
-        self.assertEqual(matches[0].location, "slide text")
-
-
 class SingleReadTests(_TempDirTest):
     def test_search_all_opens_file_once(self) -> None:
         cases = [
@@ -179,12 +115,11 @@ class CorruptBytesTests(_TempDirTest):
             PptMatcher(),
         ]
         path = self.dir / "bad.bin"
-        path.write_bytes(b"x")
-        entry = FileEntry.from_path(path)
         for matcher in matchers:
             for data in garbage:
                 with self.subTest(matcher=type(matcher).__name__, data=data):
-                    self.assertEqual(matcher.search_all(entry, [_QUERY], data=data), [])
+                    path.write_bytes(data)
+                    self.assertEqual(matcher.search_all(FileEntry.from_path(path), [_QUERY]), [])
 
 
 if __name__ == "__main__":

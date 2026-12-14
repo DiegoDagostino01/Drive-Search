@@ -37,7 +37,6 @@ class RootDedupeTests(unittest.TestCase):
                 parse_query("reprime"),
                 roots=[self.base, self.sub],
                 content=True,
-                show_progress=False,
             )
         self.assertEqual(reads.count(self.target), 1)
         self.assertEqual([m.path for m in results].count(self.target), 1)

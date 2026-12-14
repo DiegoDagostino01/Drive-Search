@@ -247,7 +247,7 @@ class IndexedSearchTests(unittest.TestCase):
         self.assertIsNone(err)
         self.assertEqual(
             matcher.match_segments(entry, queries, segments),
-            matcher.search_all(entry, queries, data),
+            matcher.search_all(entry, queries),
         )
 
 
@@ -461,7 +461,7 @@ class CachedDocPrefilterTests(unittest.TestCase):
             locations.assert_called_once()
 
     def test_might_match_is_case_aware(self) -> None:
-        doc = self.index.lookup(self.entry)
+        doc = self.index.probe(self.entry).load()
         self.assertIsNotNone(doc)
         self.assertTrue(doc.might_match(parse_queries("HELLO")))
         self.assertFalse(doc.might_match(parse_queries("HELLO", case_sensitive=True)))

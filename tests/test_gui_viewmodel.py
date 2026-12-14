@@ -20,7 +20,6 @@ from drive_search.gui.viewmodel import (
     SearchViewModel,
     eta_text,
     format_duration,
-    shorten_path,
 )
 
 
@@ -255,17 +254,6 @@ class EtaFormattingTests(unittest.TestCase):
 
     def test_eta_empty_without_total(self) -> None:
         self.assertEqual(eta_text(5, 0, elapsed=10.0), "")
-
-
-class ShortenPathTests(unittest.TestCase):
-    def test_short_path_unchanged(self) -> None:
-        self.assertEqual(shorten_path(r"C:\a\b"), r"C:\a\b")
-
-    def test_long_path_is_tail(self) -> None:
-        result = shorten_path(r"C:\a\b\c\d\e\f.txt", max_parts=3)
-        self.assertTrue(result.startswith("\u2026"))
-        self.assertIn("f.txt", result)
-        self.assertNotIn(r"\a\b", result)
 
 
 class ContentIndexViewModelTests(unittest.TestCase):

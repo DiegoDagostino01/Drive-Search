@@ -19,9 +19,9 @@ CAP = WORKERS * main._INFLIGHT_PER_WORKER
 _original_content_match = main._content_match
 
 
-def _slow_content_match(entry, queries, data=None):  # type: ignore[no-untyped-def]
+def _slow_content_match(entry, queries):  # type: ignore[no-untyped-def]
     time.sleep(0.01)
-    return _original_content_match(entry, queries, data)
+    return _original_content_match(entry, queries)
 
 
 def _counting_pool(stats: dict) -> type[ThreadPoolExecutor]:  # type: ignore[type-arg]
@@ -64,7 +64,6 @@ class PipelineTests(unittest.TestCase):
                 roots=[self.root],
                 content=True,
                 workers=WORKERS,
-                show_progress=False,
             )
         self.assertLessEqual(stats["peak"], CAP)
         self.assertGreater(stats["peak"], 1)
@@ -77,7 +76,6 @@ class PipelineTests(unittest.TestCase):
             roots=[self.root],
             content=True,
             workers=WORKERS,
-            show_progress=False,
             on_progress=lambda e: timeline.append(("progress", e)),
             on_match=lambda batch: timeline.append(("match", batch)),
         )
@@ -109,7 +107,6 @@ class PipelineTests(unittest.TestCase):
                 roots=[self.root],
                 content=True,
                 workers=WORKERS,
-                show_progress=False,
                 should_cancel=cancel.is_set,
                 on_progress=on_progress,
             )
@@ -120,7 +117,6 @@ class PipelineTests(unittest.TestCase):
                 roots=[self.root],
                 content=True,
                 workers=WORKERS,
-                show_progress=False,
             )
             worker = threading.Thread(target=target, daemon=True)
             worker.start()
@@ -156,7 +152,6 @@ class PipelineTests(unittest.TestCase):
                 roots=[self.root],
                 content=True,
                 workers=WORKERS,
-                show_progress=False,
                 should_cancel=lambda: time.monotonic() >= deadline,
             )
             elapsed = time.monotonic() - start
@@ -187,7 +182,6 @@ class PipelineTests(unittest.TestCase):
                 content=True,
                 workers=16,
                 processes=WORKERS,
-                show_progress=False,
             )
         self.assertEqual(stats["max_workers"], WORKERS)
         self.assertLessEqual(stats["peak"], CAP)
@@ -201,7 +195,6 @@ class PipelineTests(unittest.TestCase):
             parse_query("zzznomatch"),
             roots=[self.root],
             content=False,
-            show_progress=False,
             on_progress=events.append,
         )
         scanning = [e for e in events if e.phase == "scanning"]
@@ -224,7 +217,6 @@ class PipelineTests(unittest.TestCase):
                 roots=[self.root],
                 content=True,
                 workers=WORKERS,
-                show_progress=False,
                 on_match=failing,
             )
         self.assertEqual(len(results), 10)

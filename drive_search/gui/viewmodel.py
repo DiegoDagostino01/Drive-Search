@@ -119,7 +119,6 @@ class SearchViewModel:
                 content=request.search_contents,
                 processes=self._processes_for(request),
                 top=request.top if request.top > 0 else None,
-                show_progress=False,
                 on_progress=on_progress,
                 should_cancel=should_cancel,
                 on_match=on_match,
@@ -196,15 +195,3 @@ def eta_text(processed: int, total: int, elapsed: float) -> str:
         return ""
     remaining = max(0, total - processed)
     return f"  \u00b7 about {format_duration(remaining / rate)} left"
-
-
-def shorten_path(path: str, max_parts: int = 4) -> str:
-    """Return a compact tail of a path (its last ``max_parts`` components).
-
-    Keeps long network paths readable in a fixed-width label, e.g.
-    ``\u2026\\Analysis_03_06_2019\\..._Results.xlsx``.
-    """
-    parts = [part for part in path.replace("/", "\\").split("\\") if part]
-    if len(parts) <= max_parts:
-        return path
-    return "\u2026\\" + "\\".join(parts[-max_parts:])

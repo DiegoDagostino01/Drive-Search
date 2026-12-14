@@ -33,7 +33,7 @@ class _TempDirTest(unittest.TestCase):
 class TextMatcherTests(_TempDirTest):
     def test_line_location(self) -> None:
         root = make_text_tree(self.dir)
-        matches = TextMatcher().search(_entry(root / "notes.txt"), parse_query("reprime"))
+        matches = TextMatcher().search_all(_entry(root / "notes.txt"), [parse_query("reprime")])
         self.assertTrue(matches)
         self.assertEqual(matches[0].match_type, "content")
         self.assertEqual(matches[0].location, "line 2")
@@ -42,14 +42,14 @@ class TextMatcherTests(_TempDirTest):
     def test_case_insensitive_default(self) -> None:
         path = self.dir / "x.txt"
         path.write_text("REPRIME here\n", encoding="utf-8")
-        self.assertTrue(TextMatcher().search(_entry(path), parse_query("reprime")))
+        self.assertTrue(TextMatcher().search_all(_entry(path), [parse_query("reprime")]))
 
     def test_case_sensitive_no_match(self) -> None:
         path = self.dir / "x.txt"
         path.write_text("REPRIME here\n", encoding="utf-8")
         self.assertEqual(
-            TextMatcher().search(
-                _entry(path), parse_query("reprime", case_sensitive=True)
+            TextMatcher().search_all(
+                _entry(path), [parse_query("reprime", case_sensitive=True)]
             ),
             [],
         )
@@ -58,7 +58,7 @@ class TextMatcherTests(_TempDirTest):
 class PdfMatcherTests(_TempDirTest):
     def test_page_location(self) -> None:
         pdf = make_pdf(self.dir / "manual.pdf")
-        matches = PdfMatcher().search(_entry(pdf), parse_query("reprime"))
+        matches = PdfMatcher().search_all(_entry(pdf), [parse_query("reprime")])
         self.assertTrue(matches)
         self.assertEqual(matches[0].location, "page 2")
         self.assertIn("reprime", matches[0].snippet.lower())
@@ -66,13 +66,13 @@ class PdfMatcherTests(_TempDirTest):
     def test_corrupt_pdf_is_skipped(self) -> None:
         bad = self.dir / "bad.pdf"
         bad.write_text("not a real pdf", encoding="utf-8")
-        self.assertEqual(PdfMatcher().search(_entry(bad), parse_query("reprime")), [])
+        self.assertEqual(PdfMatcher().search_all(_entry(bad), [parse_query("reprime")]), [])
 
 
 class DocxMatcherTests(_TempDirTest):
     def test_paragraph_location(self) -> None:
         docx_path = make_docx(self.dir / "guide.docx")
-        matches = DocxMatcher().search(_entry(docx_path), parse_query("reprime"))
+        matches = DocxMatcher().search_all(_entry(docx_path), [parse_query("reprime")])
         self.assertTrue(matches)
         self.assertTrue(matches[0].location.startswith("paragraph"))
         self.assertIn("reprime", matches[0].snippet)
@@ -87,8 +87,8 @@ class DocxMatcherTests(_TempDirTest):
         table.cell(0, 1).text = "62 psig"
         document.save(path)
 
-        matches = DocxMatcher().search(
-            _entry(path), parse_query('"Delivery Pressure" 62')
+        matches = DocxMatcher().search_all(
+            _entry(path), [parse_query('"Delivery Pressure" 62')]
         )
 
         self.assertTrue(matches)
@@ -97,13 +97,13 @@ class DocxMatcherTests(_TempDirTest):
     def test_corrupt_docx_is_skipped(self) -> None:
         bad = self.dir / "bad.docx"
         bad.write_bytes(b"PK\x03\x04 not really a docx")
-        self.assertEqual(DocxMatcher().search(_entry(bad), parse_query("reprime")), [])
+        self.assertEqual(DocxMatcher().search_all(_entry(bad), [parse_query("reprime")]), [])
 
 
 class XlsxMatcherTests(_TempDirTest):
     def test_cell_location(self) -> None:
         xlsx_path = make_xlsx(self.dir / "book.xlsx")
-        matches = XlsxMatcher().search(_entry(xlsx_path), parse_query("reprime"))
+        matches = XlsxMatcher().search_all(_entry(xlsx_path), [parse_query("reprime")])
         self.assertTrue(matches)
         self.assertEqual(matches[0].location, "sheet 'Data' cell B12")
 
@@ -118,8 +118,8 @@ class XlsxMatcherTests(_TempDirTest):
         sheet["B12"] = "62 psig"
         workbook.save(path)
 
-        matches = XlsxMatcher().search(
-            _entry(path), parse_query('"Delivery Pressure" 62')
+        matches = XlsxMatcher().search_all(
+            _entry(path), [parse_query('"Delivery Pressure" 62')]
         )
 
         self.assertTrue(matches)
@@ -136,8 +136,8 @@ class XlsxMatcherTests(_TempDirTest):
         sheet["B12"] = "62 psig"
         workbook.save(path)
 
-        matches = XlsxMatcher().search(
-            _entry(path), parse_query('"Delivery Pressure" "62 psig"')
+        matches = XlsxMatcher().search_all(
+            _entry(path), [parse_query('"Delivery Pressure" "62 psig"')]
         )
 
         self.assertTrue(matches)
@@ -146,13 +146,13 @@ class XlsxMatcherTests(_TempDirTest):
     def test_corrupt_xlsx_is_skipped(self) -> None:
         bad = self.dir / "bad.xlsx"
         bad.write_bytes(b"PK\x03\x04 nope")
-        self.assertEqual(XlsxMatcher().search(_entry(bad), parse_query("reprime")), [])
+        self.assertEqual(XlsxMatcher().search_all(_entry(bad), [parse_query("reprime")]), [])
 
 
 class PptxMatcherTests(_TempDirTest):
     def test_slide_location(self) -> None:
         pptx_path = make_pptx(self.dir / "deck.pptx")
-        matches = PptxMatcher().search(_entry(pptx_path), parse_query("reprime"))
+        matches = PptxMatcher().search_all(_entry(pptx_path), [parse_query("reprime")])
         self.assertTrue(matches)
         self.assertEqual(matches[0].location, "slide 1")
         self.assertIn("reprime", matches[0].snippet)
@@ -171,8 +171,8 @@ class PptxMatcherTests(_TempDirTest):
         table.cell(0, 1).text = "62 psig"
         presentation.save(path)
 
-        matches = PptxMatcher().search(
-            _entry(path), parse_query('"Delivery Pressure" 62')
+        matches = PptxMatcher().search_all(
+            _entry(path), [parse_query('"Delivery Pressure" 62')]
         )
 
         self.assertTrue(matches)
@@ -181,7 +181,7 @@ class PptxMatcherTests(_TempDirTest):
     def test_corrupt_pptx_is_skipped(self) -> None:
         bad = self.dir / "bad.pptx"
         bad.write_bytes(b"PK\x03\x04 nope")
-        self.assertEqual(PptxMatcher().search(_entry(bad), parse_query("reprime")), [])
+        self.assertEqual(PptxMatcher().search_all(_entry(bad), [parse_query("reprime")]), [])
 
 
 class SearchAllTests(_TempDirTest):

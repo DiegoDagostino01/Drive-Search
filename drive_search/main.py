@@ -18,6 +18,7 @@ from concurrent.futures import (
 )
 from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
+from typing import TypeVar
 
 from .config import (
     DEFAULT_MAX_CONTENT_BYTES,
@@ -44,6 +45,7 @@ ProgressCallback = Callable[[SearchProgress], None]
 CancelCallback = Callable[[], bool]
 #: Called with newly found matches (unranked) as they are discovered.
 MatchCallback = Callable[[list[Match]], None]
+_T = TypeVar("_T")
 
 #: Progress is emitted at most this often (seconds / files); phase starts and finals always pass.
 _PROGRESS_INTERVAL_S = 0.05
@@ -68,10 +70,11 @@ class _ProgressThrottle:
         phase: str,
         processed: int,
         total: int | None,
-        current: str | None = None,
+        current: object = None,
         *,
         force: bool = False,
     ) -> None:
+        """``current`` (usually a ``Path``) is stringified only when an event is emitted."""
         if self._callback is None:
             return
         now = time.monotonic()
@@ -84,7 +87,9 @@ class _ProgressThrottle:
         if not due:
             return
         self._phase, self._time, self._count = phase, now, processed
-        self._callback(SearchProgress(phase, processed, total, current))
+        self._callback(
+            SearchProgress(phase, processed, total, None if current is None else str(current))
+        )
 
 
 def _dedupe_roots(roots: Sequence[Path]) -> list[Path]:
@@ -228,7 +233,6 @@ def run_search(
     scan_workers: int | None = None,
     processes: int = 0,
     top: int | None = None,
-    show_progress: bool = True,  # ignored: kept for API compatibility; bars live in cli.py
     on_progress: ProgressCallback | None = None,
     should_cancel: CancelCallback | None = None,
     on_match: MatchCallback | None = None,
@@ -311,7 +315,7 @@ def run_search(
             except Exception as exc:  # noqa: BLE001 - one bad file must not abort the scan
                 logger.warning("Skipping %s: %s", entry.path, exc)
             scanned += 1
-            progress.report("scanning", scanned, None, str(entry.path))
+            progress.report("scanning", scanned, None, entry.path)
         progress.report("scanning", scanned, scanned, force=True)
         return rank_multi(matches, query_list, top=top)
 
@@ -369,7 +373,7 @@ def run_search(
             except Exception as exc:  # noqa: BLE001 - one bad file must not abort the scan
                 logger.warning("Skipping %s: %s", entry.path, exc)
             scanned += 1
-            progress.report("scanning", scanned, None, str(entry.path))
+            progress.report("scanning", scanned, None, entry.path)
 
         progress.report("scanning", scanned, scanned, force=True)
 
@@ -388,7 +392,7 @@ def run_search(
                     "reading",
                     completed,
                     submitted,
-                    str(path),
+                    path,
                     force=completed == submitted,
                 )
         wait_on_exit = not cancelled
@@ -468,43 +472,49 @@ def _read_bytes(entry: FileEntry) -> bytes | None:
         return None
 
 
+def _in_parse_pool(
+    fn: Callable[..., _T],
+    args: tuple,
+    parse_pool: ProcessPoolExecutor | None,
+    gate: _ParseGate,
+) -> _T | None:
+    """Run ``fn(*args)`` in a parse worker (in-thread without a pool); ``None`` once cancelled.
+
+    If a parse worker crashes, this call and the rest of the search fall back to
+    in-thread parsing.
+    """
+    if parse_pool is not None and not gate.degraded.is_set():
+        try:
+            with gate.lock:
+                if gate.closed.is_set():
+                    return None
+                future = parse_pool.submit(fn, *args)
+            return future.result()
+        except BrokenProcessPool:
+            if gate.closed.is_set():
+                return None
+            gate.degrade()
+    if gate.closed.is_set():
+        return None
+    return fn(*args)
+
+
 def _parse_in_pool(
     entry: FileEntry,
     queries: Sequence[SearchQuery],
     parse_pool: ProcessPoolExecutor,
-    gate: _ParseGate | None = None,
+    gate: _ParseGate,
 ) -> list[Match]:
     """Process mode: a parse worker reads and parses the file; this thread only waits.
 
     (The T2.3 read-in-parent split was reverted after an A/B showed < 10% gain.)
-    If a parse worker crashes, the file is parsed in-thread and the rest of the
-    search follows.
     """
-    gate = gate or _ParseGate()
-    if not gate.degraded.is_set():
-        try:
-            with gate.lock:
-                if gate.closed.is_set():
-                    return []
-                future = parse_pool.submit(_content_match, entry, queries)
-            return future.result()
-        except BrokenProcessPool:
-            if gate.closed.is_set():
-                return []
-            gate.degrade()
-    if gate.closed.is_set():
-        return []
-    return _content_match(entry, queries)
+    return _in_parse_pool(_content_match, (entry, queries), parse_pool, gate) or []
 
 
-def _content_match(
-    entry: FileEntry, queries: Sequence[SearchQuery], data: bytes | None = None
-) -> list[Match]:
+def _content_match(entry: FileEntry, queries: Sequence[SearchQuery]) -> list[Match]:
     """Content-match one file; top-level (picklable) so it runs in a thread *or*
     a spawned worker process (see ``run_search(processes=...)``).
-
-    ``data`` optionally carries bytes the caller already read and budgeted; the
-    engine passes none, so the matcher reads the file under the budget.
 
     The matcher is re-derived inside the worker rather than sent across the
     process boundary, so only the picklable ``FileEntry`` and queries travel in
@@ -517,8 +527,6 @@ def _content_match(
     matcher = matcher_for(entry.path)
     if matcher is None:
         return []
-    if data is not None:
-        return matcher.search_all(entry, queries, data)
     reserved = _read_budget.reserve(entry.size_bytes)
     try:
         return matcher.search_all(entry, queries)
@@ -532,29 +540,6 @@ def _extract_segments_task(entry: FileEntry, data: bytes) -> tuple[list[Segment]
     if matcher is None:
         return [], None
     return matcher.extract_segments(entry.path, data)
-
-
-def _extract_segments_in_pool(
-    entry: FileEntry,
-    data: bytes,
-    parse_pool: ProcessPoolExecutor | None,
-    gate: _ParseGate,
-) -> tuple[list[Segment], str | None] | None:
-    """Extract in a parse worker (or in-thread without a pool); ``None`` once cancelled."""
-    if parse_pool is not None and not gate.degraded.is_set():
-        try:
-            with gate.lock:
-                if gate.closed.is_set():
-                    return None
-                future = parse_pool.submit(_extract_segments_task, entry, data)
-            return future.result()
-        except BrokenProcessPool:
-            if gate.closed.is_set():
-                return None
-            gate.degrade()
-    if gate.closed.is_set():
-        return None
-    return _extract_segments_task(entry, data)
 
 
 _HIT_COPIES = 3  # reserved multiple of a cached hit's decoded-size bound; see _index_task
@@ -600,7 +585,7 @@ def _index_task(
         data = _read_bytes(entry)
         if data is None:
             return []
-        extracted = _extract_segments_in_pool(entry, data, parse_pool, gate)
+        extracted = _in_parse_pool(_extract_segments_task, (entry, data), parse_pool, gate)
     finally:
         _read_budget.release(reserved)
     if extracted is None:  # cancelled mid-search

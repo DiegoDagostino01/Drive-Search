@@ -44,9 +44,9 @@ def make_text_tree(root: Path) -> Path:
 
 def make_pdf(path: Path) -> Path:
     """Write a 2-page PDF with the keyword on page 2."""
-    import fitz
+    import pymupdf
 
-    doc = fitz.open()
+    doc = pymupdf.open()
     doc.new_page().insert_text((72, 72), "intro page without the keyword")
     doc.new_page().insert_text((72, 72), "please reprime the system here")
     doc.save(str(path))

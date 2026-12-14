@@ -382,11 +382,6 @@ class ContentIndex:
             return None
         return PendingDoc(self, key, blobs, stored, lengths, len(lengths_payload))
 
-    def lookup(self, entry: FileEntry) -> CachedDoc | None:
-        """Return the cached file when (size, mtime, extractor) match, with its text decoded."""
-        pending = self.probe(entry)
-        return None if pending is None else pending.load()
-
     def _touch(self, key: str) -> None:
         """Record a ``last_used`` update; flush the pending batch once it is large enough."""
         with self._lock:
@@ -397,7 +392,8 @@ class ContentIndex:
 
     def get(self, entry: FileEntry) -> list[Segment] | None:
         """Return cached segments when (size, mtime, extractor) match; otherwise ``None``."""
-        doc = self.lookup(entry)
+        pending = self.probe(entry)
+        doc = None if pending is None else pending.load()
         return None if doc is None else doc.segments()
 
     def put(self, entry: FileEntry, segments: list[Segment]) -> None:

@@ -132,41 +132,16 @@ def _original_span(offsets: list[int], f_start: int, f_end: int) -> tuple[int, i
     return bisect_right(offsets, f_start) - 1, bisect_left(offsets, f_end)
 
 
-class Matcher(ABC):
-    """Abstract matcher: decides support and produces matches for a file."""
-
-    @abstractmethod
-    def supports(self, path: Path) -> bool:
-        """Whether this matcher can handle ``path``."""
-
-    @abstractmethod
-    def search_all(
-        self, entry: FileEntry, queries: Sequence[SearchQuery]
-    ) -> list[Match]:
-        """Return matches for ``entry`` across every query in ``queries``.
-
-        The file is read at most once; each match is tagged (via ``Match.query``)
-        with the query it satisfied. Never raises: logs and returns ``[]``.
-        """
-
-    def search(self, entry: FileEntry, query: SearchQuery) -> list[Match]:
-        """Convenience wrapper to match a single ``query``."""
-        return self.search_all(entry, [query])
-
-
-class ContentMatcher(Matcher):
+class ContentMatcher(ABC):
     """Base for content matchers.
 
     Subclasses set ``extensions`` and implement :meth:`_iter_segments`. This base
-    handles statting the file, scanning each segment for every query needle,
+    handles reading the file, scanning each segment for every query needle,
     building snippets, capping occurrences, and converting parser errors on
     corrupt/locked files into a logged warning plus an empty result.
     """
 
     extensions: frozenset[str] = frozenset()
-
-    def supports(self, path: Path) -> bool:
-        return path.suffix.casefold() in self.extensions
 
     @abstractmethod
     def _iter_segments(self, path: Path, data: bytes) -> Iterator[Segment]:
@@ -175,17 +150,12 @@ class ContentMatcher(Matcher):
         ``path`` is for locations and logging only; never reopen it.
         """
 
-    def search_all(
-        self,
-        entry: FileEntry,
-        queries: Sequence[SearchQuery],
-        data: bytes | None = None,
-    ) -> list[Match]:
+    def search_all(self, entry: FileEntry, queries: Sequence[SearchQuery]) -> list[Match]:
+        """Read ``entry`` once and match every query; never raises (logs and returns partial)."""
         matches: list[Match] = []
         try:
-            if data is None:
-                with open(extended_path(entry.path), "rb") as handle:
-                    data = handle.read()
+            with open(extended_path(entry.path), "rb") as handle:
+                data = handle.read()
             self._match_into(matches, entry, queries, self._iter_segments(entry.path, data))
         except Exception as exc:  # noqa: BLE001 - third-party parsers raise broadly
             # Corrupt, locked, or otherwise unreadable file: log and keep going.

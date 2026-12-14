@@ -68,8 +68,8 @@ class XlsMatcherTests(unittest.TestCase):
         path = self.dir / "book.xls"
         path.write_bytes(b"dummy")
         with patch.object(xls_module.xlrd, "open_workbook", return_value=FakeBook()):
-            matches = XlsMatcher().search(
-                FileEntry.from_path(path), parse_query("reprime")
+            matches = XlsMatcher().search_all(
+                FileEntry.from_path(path), [parse_query("reprime")]
             )
         self.assertTrue(matches)
         self.assertEqual(matches[0].match_type, "content")
@@ -98,8 +98,8 @@ class XlsMatcherTests(unittest.TestCase):
         path = self.dir / "book.xls"
         path.write_bytes(b"dummy")
         with patch.object(xls_module.xlrd, "open_workbook", return_value=FakeBook()):
-            matches = XlsMatcher().search(
-                FileEntry.from_path(path), parse_query('"Delivery Pressure" 62')
+            matches = XlsMatcher().search_all(
+                FileEntry.from_path(path), [parse_query('"Delivery Pressure" 62')]
             )
 
         self.assertTrue(matches)
@@ -109,7 +109,7 @@ class XlsMatcherTests(unittest.TestCase):
         bad = self.dir / "bad.xls"
         bad.write_bytes(b"not really an xls")
         self.assertEqual(
-            XlsMatcher().search(FileEntry.from_path(bad), parse_query("reprime")), []
+            XlsMatcher().search_all(FileEntry.from_path(bad), [parse_query("reprime")]), []
         )
 
 
@@ -125,14 +125,14 @@ class LegacyOleMatcherTests(unittest.TestCase):
         bad = self.dir / "bad.doc"
         bad.write_bytes(b"not really a doc")
         self.assertEqual(
-            DocMatcher().search(FileEntry.from_path(bad), parse_query("reprime")), []
+            DocMatcher().search_all(FileEntry.from_path(bad), [parse_query("reprime")]), []
         )
 
     def test_non_ole_ppt_is_skipped(self) -> None:
         bad = self.dir / "bad.ppt"
         bad.write_bytes(b"not really a ppt")
         self.assertEqual(
-            PptMatcher().search(FileEntry.from_path(bad), parse_query("reprime")), []
+            PptMatcher().search_all(FileEntry.from_path(bad), [parse_query("reprime")]), []
         )
 
     def test_ole_without_expected_stream_is_skipped(self) -> None:
@@ -140,7 +140,7 @@ class LegacyOleMatcherTests(unittest.TestCase):
         bad = self.dir / "weird.doc"
         bad.write_bytes(_OLE_MAGIC + b"\x00" * 64)
         self.assertEqual(
-            DocMatcher().search(FileEntry.from_path(bad), parse_query("reprime")), []
+            DocMatcher().search_all(FileEntry.from_path(bad), [parse_query("reprime")]), []
         )
 
 

@@ -13,23 +13,19 @@ from ..config import (
     SCORE_FILENAME_PARTIAL,
     SCORE_PATH_PARTIAL,
     MatchStrictness,
+    strictness_by_label,
 )
 from ..models import FileEntry, Match, SearchQuery
-from .base import Matcher, contains, looks_like_identifier, normalize_identifier
+from .base import contains, looks_like_identifier, normalize_identifier
 
+#: ``Balanced`` defaults for :func:`_qualifying_prefix` (>= 8 compact chars and >= 75%).
 _PREFIX_MIN_COMPACT_CHARS = 8
-_PREFIX_MIN_COMPACT_RATIO_NUMERATOR = 3
-_PREFIX_MIN_COMPACT_RATIO_DENOMINATOR = 4
-#: The default (``Balanced``) prefix-coverage fraction, kept as a float so the
-#: configurable strictness levels and the historical defaults share one source.
-_DEFAULT_PREFIX_RATIO = (
-    _PREFIX_MIN_COMPACT_RATIO_NUMERATOR / _PREFIX_MIN_COMPACT_RATIO_DENOMINATOR
-)
+_DEFAULT_PREFIX_RATIO = 0.75
 #: Parents kept in the per-matcher cache; the walker interleaves directories.
 _PARENT_CACHE_MAX = 4096
 
 
-class FilenameMatcher(Matcher):
+class FilenameMatcher:
     """Match query needles against the file name and its parent folders.
 
     A needle found in the file's own name is the strongest signal (exact when the
@@ -48,28 +44,17 @@ class FilenameMatcher(Matcher):
 
     def __init__(self, strictness: MatchStrictness | None = None) -> None:
         """Configure how much of an engineering identifier must be present for a
-        *partial* filename/folder match to qualify (see :class:`MatchStrictness`).
-
-        With no ``strictness`` the original defaults apply (>= 8 compact chars
-        and >= 75% of the term), so existing callers are unchanged. ``Exact``
-        strictness disables the partial fallback so only whole terms match.
+        *partial* filename/folder match to qualify (see :class:`MatchStrictness`);
+        ``None`` means ``Balanced``. ``Exact`` disables the partial fallback.
         """
-        if strictness is None:
-            self._allow_partial = True
-            self._min_prefix_chars = _PREFIX_MIN_COMPACT_CHARS
-            self._min_prefix_ratio = _DEFAULT_PREFIX_RATIO
-            self._whole_word = False
-        else:
-            self._allow_partial = strictness.allow_partial
-            self._min_prefix_chars = strictness.min_prefix_chars
-            self._min_prefix_ratio = strictness.min_prefix_ratio
-            self._whole_word = strictness.whole_word
+        level = strictness or strictness_by_label(None)
+        self._allow_partial = level.allow_partial
+        self._min_prefix_chars = level.min_prefix_chars
+        self._min_prefix_ratio = level.min_prefix_ratio
+        self._whole_word = level.whole_word
         # parent_text -> {(case_sensitive, needle): parent-level outcome}, LRU-bounded.
         # not thread-safe: one matcher per run_search, used from one thread
         self._parent_cache: OrderedDict[str, dict[tuple[bool, str], tuple]] = OrderedDict()
-
-    def supports(self, path: Path) -> bool:
-        return True
 
     def search_all(
         self, entry: FileEntry, queries: Sequence[SearchQuery]
@@ -313,22 +298,6 @@ def _could_contain_identifier(haystack: str, normalized_needle: str) -> bool:
         and normalized_needle[0] in haystack
         and normalized_needle[-1] in haystack
     )
-
-
-def _exact_stem_match(stem: str, needle: str, *, case_sensitive: bool) -> bool:
-    """True when a filename stem equals the needle literally or as an ID."""
-    if case_sensitive:
-        if stem == needle:
-            return True
-    elif stem.casefold() == needle.casefold():
-        return True
-
-    if looks_like_identifier(needle):
-        return normalize_identifier(stem, case_sensitive=case_sensitive) == normalize_identifier(
-            needle, case_sensitive=case_sensitive
-        )
-
-    return False
 
 
 def _matching_folder(

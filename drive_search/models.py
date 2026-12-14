@@ -102,10 +102,6 @@ class SearchQuery:
         """All search needles (phrases first, then terms)."""
         return [*self.phrases, *self.terms]
 
-    def normalize(self, text: str) -> str:
-        """Case-fold ``text`` unless the query is case-sensitive."""
-        return text if self.case_sensitive else text.casefold()
-
 
 def _dedupe_needles(
     phrases: list[str], terms: list[str], *, case_sensitive: bool

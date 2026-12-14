@@ -14,7 +14,7 @@ from pathlib import Path
 from drive_search.main import _make_live_stream
 from drive_search.matchers.base import ContentMatcher, Segment
 from drive_search.matchers.filename import FilenameMatcher
-from drive_search.models import FileEntry, Match, SearchQuery, parse_query
+from drive_search.models import FileEntry, Match, parse_query
 from drive_search.ranker import rank, rank_multi
 
 _NOW = datetime(2026, 1, 1)
@@ -29,9 +29,9 @@ class _SegmentMatcher(ContentMatcher):
     def _iter_segments(self, path: Path, data: bytes) -> Iterator[Segment]:
         yield from self._segments
 
-    def search_all(self, entry, queries, data: bytes | None = b""):  # type: ignore[override]
+    def search_all(self, entry, queries):  # type: ignore[override]
         # Segments are in-memory: never read the (non-existent) path from disk.
-        return super().search_all(entry, queries, data=data)
+        return self.match_segments(entry, queries, self._segments)
 
 
 _SEGMENTS: list[Segment] = [

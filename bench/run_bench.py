@@ -65,7 +65,7 @@ def _valve_pump_text() -> str:
 
 def make_corpus(out: Path, n_files: int, seed: int) -> None:
     import docx
-    import fitz
+    import pymupdf
     import openpyxl
     from pptx import Presentation
     from pptx.util import Inches
@@ -128,12 +128,12 @@ def make_corpus(out: Path, n_files: int, seed: int) -> None:
                 body += "\n" + " ".join(extra) + "\n"
             path.write_text(body, encoding="utf-8")
         elif kind == "pdf":
-            doc = fitz.open()
+            doc = pymupdf.open()
             for _ in range(rng.randint(1, 5)):
                 page = doc.new_page()
-                page.insert_textbox(fitz.Rect(72, 72, 540, 770), _text(rng, 60), fontsize=9)
+                page.insert_textbox(pymupdf.Rect(72, 72, 540, 770), _text(rng, 60), fontsize=9)
             if extra:
-                doc[0].insert_textbox(fitz.Rect(72, 780, 540, 820), " ".join(extra), fontsize=9)
+                doc[0].insert_textbox(pymupdf.Rect(72, 780, 540, 820), " ".join(extra), fontsize=9)
             doc.save(path)
             doc.close()
         elif kind == "docx":
@@ -254,7 +254,7 @@ def run_once(roots, queries, content, processes, kwargs, time_limit=None) -> dic
     TALLY.reset()
     cpu0 = time.process_time()
     results = run_search(queries=queries, roots=roots, content=content, processes=processes,
-                         show_progress=False, on_progress=on_progress,
+                         on_progress=on_progress,
                          should_cancel=should_cancel, **kwargs)
     t_end = time.perf_counter()
     cpu = time.process_time() - cpu0

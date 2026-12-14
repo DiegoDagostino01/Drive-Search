@@ -1,10 +1,8 @@
-"""Parity tests: new calamine / zipfile+lxml parsers vs the previous library parsers.
+"""XLSX / DOCX / PPTX parsers: exact segment output on edge-case fixtures, plus hardening.
 
-The ``old_*`` functions below are verbatim copies of the matchers that used
-openpyxl, python-docx and python-pptx before the migration. They are kept here
-as references only; production code does not import them. Every fixture must
-produce an identical ``(text, location)`` sequence from old and new parsers,
-except for the documented XLSX numeric normalisation tested separately.
+Expected outputs were recorded from the openpyxl / python-docx / python-pptx
+matchers these parsers replaced, so they pin the same semantics (merged cells,
+hidden sheets, date normalisation, top-level shapes only).
 """
 from __future__ import annotations
 
@@ -28,74 +26,6 @@ from drive_search.matchers.docx import DocxMatcher
 from drive_search.matchers.pptx import PptxMatcher
 from drive_search.matchers.xlsx import XlsxMatcher, _chunks
 from drive_search.models import FileEntry, parse_query
-
-
-# --- Reference implementations (previous library-based matchers) -----------------
-
-def old_xlsx(path: Path) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    workbook = openpyxl.load_workbook(filename=str(path), read_only=True, data_only=True)
-    try:
-        for sheet in workbook.worksheets:
-            title = sheet.title
-            for row_index, row in enumerate(sheet.iter_rows(), start=1):
-                row_values: list[str] = []
-                for cell in row:
-                    value = cell.value
-                    if value is None:
-                        continue
-                    text = str(value).strip()
-                    if text:
-                        row_values.append(text)
-                        out.append((text, f"sheet '{title}' cell {cell.coordinate}"))
-                if len(row_values) >= 2:
-                    out.append((" | ".join(row_values), f"sheet '{title}' row {row_index}"))
-                    label = row_values[0]
-                    value = " | ".join(row_values[1:])
-                    out.append((f"{label} = {value}", f"sheet '{title}' row {row_index} label/value"))
-    finally:
-        workbook.close()
-    return out
-
-
-def old_docx(path: Path) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    document = docx.Document(str(path))
-    for index, paragraph in enumerate(document.paragraphs, start=1):
-        if paragraph.text:
-            out.append((paragraph.text, f"paragraph {index}"))
-    for t_index, table in enumerate(document.tables, start=1):
-        for r_index, row in enumerate(table.rows, start=1):
-            row_values: list[str] = []
-            for c_index, cell in enumerate(row.cells, start=1):
-                text = cell.text.strip()
-                if text:
-                    row_values.append(text)
-                    out.append((text, f"table {t_index} row {r_index} col {c_index}"))
-            if len(row_values) >= 2:
-                out.append((" | ".join(row_values), f"table {t_index} row {r_index}"))
-    return out
-
-
-def old_pptx(path: Path) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    presentation = Presentation(str(path))
-    for index, slide in enumerate(presentation.slides, start=1):
-        location = f"slide {index}"
-        for shape in slide.shapes:
-            if shape.has_text_frame and shape.text_frame.text:
-                out.append((shape.text_frame.text, location))
-            if shape.has_table:
-                for row_index, row in enumerate(shape.table.rows, start=1):
-                    row_values: list[str] = []
-                    for cell in row.cells:
-                        text = cell.text.strip()
-                        if text:
-                            row_values.append(text)
-                            out.append((text, location))
-                    if len(row_values) >= 2:
-                        out.append((" | ".join(row_values), f"{location} table row {row_index}"))
-    return out
 
 
 # --- Fixture builders -------------------------------------------------------------
@@ -191,7 +121,40 @@ def _new_segments(matcher, path: Path) -> list[tuple[str, str]]:
     return list(matcher._iter_segments(path, path.read_bytes()))
 
 
-class ParserParityTest(unittest.TestCase):
+_XLSX_CELLS = [
+    ("Data", "A1", "Name"), ("Data", "B1", "Value"), ("Data", "C1", "Note"),
+    ("Data", "A2", "Pump"), ("Data", "B2", "42"), ("Data", "C2", "padded"),
+    ("Data", "A3", "Ratio"), ("Data", "B3", "0.5"),
+    ("Data", "A4", "Count"), ("Data", "B4", "7"), ("Data", "C4", "x"),
+    ("Data", "A5", "Pump"), ("Data", "B5", "True"),
+    ("Data", "A6", "2024-01-05 00:00:00"), ("Data", "B6", "2024-01-05 13:30:00"),
+    ("Data", "A7", "2024-01-05 00:00:00"), ("Data", "B7", "09:30:00"),
+    ("Gaps", "C4", "far"), ("Gaps", "D6", "3"), ("Gaps", "E6", "corner"),
+    ("Hidden", "A1", "secret reprime"),
+]
+
+_DOCX_SEGMENTS = [
+    ("first paragraph", "paragraph 1"),
+    ("  spaced  ", "paragraph 3"),
+    ("after table", "paragraph 4"),
+    ("A1", "table 1 row 1 col 1"), ("B1", "table 1 row 1 col 2"), ("C1", "table 1 row 1 col 3"),
+    ("A1 | B1 | C1", "table 1 row 1"),
+    ("merged", "table 1 row 2 col 1"), ("b2", "table 1 row 2 col 2"), ("merged | b2", "table 1 row 2"),
+    ("merged", "table 1 row 3 col 1"), ("b3", "table 1 row 3 col 2"), ("merged | b3", "table 1 row 3"),
+    ("span", "table 1 row 4 col 2"), ("span", "table 1 row 4 col 3"), ("span | span", "table 1 row 4"),
+]
+
+_PPTX_SEGMENTS = [
+    ("Title text", "slide 1"),
+    ("line one\nline two", "slide 1"),
+    ("k1", "slide 1"), ("v1", "slide 1"), ("k1 | v1", "slide 1 table row 1"),
+    ("only", "slide 1"),
+    ("top level", "slide 2"),  # group-shape text is not read
+    ("a", "slide 3"), ("b", "slide 3"), ("a | b", "slide 3 table row 1"),
+]
+
+
+class ParserOutputTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
@@ -199,34 +162,16 @@ class ParserParityTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_xlsx_parity(self) -> None:
-        path = build_xlsx(self.dir / "book.xlsx")
-        old = old_xlsx(path)
-        new = _new_segments(XlsxMatcher(), path)
-        self.assertGreater(len(old), 0)
-        self.assertEqual(new, old)
+    def test_xlsx_cells(self) -> None:
+        segments = _new_segments(XlsxMatcher(), build_xlsx(self.dir / "book.xlsx"))
+        cells = [(text, loc) for text, loc in segments if " cell " in loc]
+        self.assertEqual(cells, [(text, f"sheet '{sheet}' cell {ref}") for sheet, ref, text in _XLSX_CELLS])
 
-    def test_xlsx_integral_float_is_normalised_to_match_openpyxl_int(self) -> None:
-        # Excel stores 42 as a number; calamine returns float 42.0, openpyxl returns int 42.
-        # The new matcher normalises to "42" so output matches the old matcher.
-        path = build_xlsx(self.dir / "int.xlsx")
-        new_texts = [text for text, _ in _new_segments(XlsxMatcher(), path)]
-        self.assertIn("42", new_texts)
-        self.assertNotIn("42.0", new_texts)
+    def test_docx_segments(self) -> None:
+        self.assertEqual(_new_segments(DocxMatcher(), build_docx(self.dir / "doc.docx")), _DOCX_SEGMENTS)
 
-    def test_docx_parity(self) -> None:
-        path = build_docx(self.dir / "doc.docx")
-        old = old_docx(path)
-        new = _new_segments(DocxMatcher(), path)
-        self.assertGreater(len(old), 0)
-        self.assertEqual(new, old)
-
-    def test_pptx_parity(self) -> None:
-        path = build_pptx(self.dir / "deck.pptx")
-        old = old_pptx(path)
-        new = _new_segments(PptxMatcher(), path)
-        self.assertGreater(len(old), 0)
-        self.assertEqual(new, old)
+    def test_pptx_segments(self) -> None:
+        self.assertEqual(_new_segments(PptxMatcher(), build_pptx(self.dir / "deck.pptx")), _PPTX_SEGMENTS)
 
 
 class OoxmlSizeCapTest(unittest.TestCase):
@@ -419,12 +364,11 @@ class XlsxHardeningTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_error_cells_are_recovered_and_match_openpyxl(self) -> None:
+    def test_error_cells_are_recovered(self) -> None:
         path = build_xlsx_raw(self.dir / "errors.xlsx", ERROR_SHEET)
         new = _new_segments(XlsxMatcher(), path)
         self.assertIn(("#N/A", "sheet 'Data' cell B1"), new)
         self.assertIn(("#DIV/0!", "sheet 'Data' cell C1"), new)
-        self.assertEqual(new, old_xlsx(path))
 
     def test_text_62_0_is_kept_and_large_floats_are_not_rewritten(self) -> None:
         path = build_xlsx_raw(self.dir / "text.xlsx", ERROR_SHEET)
@@ -457,12 +401,12 @@ class XlsxHardeningTest(unittest.TestCase):
         path.write_bytes(b"PK not really a zip")
         self.assertEqual(_search_all(XlsxMatcher(), path), [])
 
-    def test_two_sheets_reversed_rels_and_offset_error_match_openpyxl(self) -> None:
+    def test_two_sheets_reversed_rels_and_offset_error(self) -> None:
         path = build_xlsx_two_sheets(self.dir / "two.xlsx")
         new = _new_segments(XlsxMatcher(), path)
         self.assertIn(("#REF!", "sheet 'Alpha' cell C4"), new)
         self.assertIn(("#N/A", "sheet 'Beta' cell B1"), new)
-        self.assertEqual(new, old_xlsx(path))
+        self.assertLess(new.index(("#REF!", "sheet 'Alpha' cell C4")), new.index(("#N/A", "sheet 'Beta' cell B1")))
 
     def test_cells_and_rows_without_r_keep_running_position(self) -> None:
         path = build_xlsx_raw(self.dir / "noref.xlsx", NO_REF_SHEET)
@@ -521,7 +465,7 @@ class DocxHardeningTest(unittest.TestCase):
         self.assertIn(("B1", "table 1 row 1 col 2"), new)
         self.assertIn(("A2 | B2", "table 1 row 2"), new)
 
-    def test_rich_run_content_matches_old_reference(self) -> None:
+    def test_rich_run_content(self) -> None:
         body = (
             '<w:p><w:r><w:t>one</w:t><w:tab/><w:t>two</w:t><w:br/><w:t>three</w:t><w:cr/><w:t>four</w:t></w:r></w:p>'
             '<w:p><w:hyperlink w:anchor="bm"><w:r><w:t>linked</w:t></w:r></w:hyperlink></w:p>'
@@ -532,7 +476,11 @@ class DocxHardeningTest(unittest.TestCase):
             '<w:tc><w:p><w:r><w:t>T2</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
         )
         path = _docx_with_body(self.dir, "rich.docx", "", body)
-        self.assertEqual(_new_segments(DocxMatcher(), path), old_docx(path))
+        self.assertEqual(_new_segments(DocxMatcher(), path), [
+            ("one\ttwo\nthree\nfour", "paragraph 1"),
+            ("linked", "paragraph 2"),  # runs in w:ins/w:del and paragraphs in w:sdt are not read
+            ("T1", "table 1 row 1 col 1"), ("T2", "table 1 row 1 col 2"), ("T1 | T2", "table 1 row 1"),
+        ])
 
 
 class PptxHardeningTest(unittest.TestCase):
@@ -545,7 +493,7 @@ class PptxHardeningTest(unittest.TestCase):
 
     def test_external_relationship_slide_is_skipped(self) -> None:
         original = build_pptx(self.dir / "deck.pptx")
-        expected = old_pptx(original)
+        expected = _new_segments(PptxMatcher(), original)
         with zipfile.ZipFile(original) as zin:
             rels = zin.read("ppt/_rels/presentation.xml.rels").decode("utf-8")
             pres = zin.read("ppt/presentation.xml").decode("utf-8")

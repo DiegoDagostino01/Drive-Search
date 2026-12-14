@@ -35,7 +35,6 @@ class ContentSizeLimitTests(unittest.TestCase):
             parse_query("reprime"),
             root=self.root,
             content=True,
-            show_progress=False,
             max_content_bytes=1000,  # 1 KB cap
         )
         names = {match.path.name for match in results}
@@ -55,7 +54,6 @@ class ContentSizeLimitTests(unittest.TestCase):
             parse_query("reprime"),
             root=self.root,
             content=True,
-            show_progress=False,
             max_content_bytes=10 * 1024 * 1024,  # 10 MB cap -> everything read
         )
         names = {match.path.name for match in results}

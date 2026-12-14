@@ -24,7 +24,7 @@ class ReadBudgetTests(unittest.TestCase):
 
     def test_tiny_budget_serializes_reads_without_losing_matches(self) -> None:
         baseline = run_search(
-            parse_query("reprime"), root=self.root, content=True, show_progress=False
+            parse_query("reprime"), root=self.root, content=True
         )
         # A 1-byte budget forces every read through the "let a too-big file pass
         # alone" path, fully serializing content reads: proves the gate never
@@ -34,7 +34,6 @@ class ReadBudgetTests(unittest.TestCase):
                 parse_query("reprime"),
                 root=self.root,
                 content=True,
-                show_progress=False,
             )
         self.assertTrue(constrained)
         self.assertEqual(
@@ -47,7 +46,7 @@ class ReadBudgetTests(unittest.TestCase):
             index = ContentIndex(Path(tmp) / "index.sqlite3")
             try:
                 cold = run_search(
-                    parse_query("reprime"), root=self.root, content=True, show_progress=False, index=index
+                    parse_query("reprime"), root=self.root, content=True, index=index
                 )
                 self.assertGreater(index.stats().files, 0)
                 # Warm run: every content file is a hit, so the 1-byte budget gates only the
@@ -56,7 +55,7 @@ class ReadBudgetTests(unittest.TestCase):
                     main, "_read_bytes", wraps=main._read_bytes
                 ) as reads:
                     warm = run_search(
-                        parse_query("reprime"), root=self.root, content=True, show_progress=False, index=index
+                        parse_query("reprime"), root=self.root, content=True, index=index
                     )
                 reads.assert_not_called()
             finally:

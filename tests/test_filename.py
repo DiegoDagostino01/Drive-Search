@@ -32,24 +32,24 @@ class FilenameMatcherTests(unittest.TestCase):
         return FileEntry.from_path(path)
 
     def test_exact_stem_scores_full(self) -> None:
-        match = FilenameMatcher().search(self._entry("reprime.txt"), parse_query("reprime"))
+        match = FilenameMatcher().search_all(self._entry("reprime.txt"), [parse_query("reprime")])
         self.assertTrue(match)
         self.assertEqual(match[0].score, SCORE_FILENAME_EXACT)
         self.assertEqual(match[0].match_type, "filename")
 
     def test_partial_scores_half(self) -> None:
-        match = FilenameMatcher().search(
-            self._entry("reprime_log.txt"), parse_query("reprime")
+        match = FilenameMatcher().search_all(
+            self._entry("reprime_log.txt"), [parse_query("reprime")]
         )
         self.assertTrue(match)
         self.assertEqual(match[0].score, SCORE_FILENAME_PARTIAL)
 
     def test_no_match(self) -> None:
-        match = FilenameMatcher().search(self._entry("other.txt"), parse_query("reprime"))
+        match = FilenameMatcher().search_all(self._entry("other.txt"), [parse_query("reprime")])
         self.assertEqual(match, [])
 
     def test_case_insensitive(self) -> None:
-        match = FilenameMatcher().search(self._entry("REPRIME.txt"), parse_query("reprime"))
+        match = FilenameMatcher().search_all(self._entry("REPRIME.txt"), [parse_query("reprime")])
         self.assertTrue(match)
         self.assertEqual(match[0].score, SCORE_FILENAME_EXACT)
 
@@ -58,8 +58,8 @@ class FilenameMatcherTests(unittest.TestCase):
         # when the prefix has at least 8 compact chars and 75% coverage. Scored
         # below a full partial hit, and the term is preserved on the match so
         # AND-coverage still counts it.
-        match = FilenameMatcher().search(
-            self._entry("ID285TH1.txt"), parse_query("ID285TH12")
+        match = FilenameMatcher().search_all(
+            self._entry("ID285TH1.txt"), [parse_query("ID285TH12")]
         )
         self.assertTrue(match)
         self.assertEqual(match[0].match_type, "filename")
@@ -73,8 +73,8 @@ class FilenameMatcherTests(unittest.TestCase):
         folder.mkdir()
         path = folder / "report.pdf"
         path.write_text("x", encoding="utf-8")
-        match = FilenameMatcher().search(
-            FileEntry.from_path(path), parse_query("ID285TH12")
+        match = FilenameMatcher().search_all(
+            FileEntry.from_path(path), [parse_query("ID285TH12")]
         )
         self.assertTrue(match)
         self.assertEqual(match[0].match_type, "folder")
@@ -83,20 +83,20 @@ class FilenameMatcherTests(unittest.TestCase):
 
     def test_prefix_below_threshold_does_not_match(self) -> None:
         # Longest shared prefix (ABC = 3) is under both 8 compact chars and 75%.
-        match = FilenameMatcher().search(
-            self._entry("ABC.txt"), parse_query("ABCDEFGH")
+        match = FilenameMatcher().search_all(
+            self._entry("ABC.txt"), [parse_query("ABCDEFGH")]
         )
         self.assertEqual(match, [])
 
     def test_prefix_fallback_rejects_broad_product_family(self) -> None:
-        match = FilenameMatcher().search(
-            self._entry("39-00 legacy project.pdf"), parse_query("39-0097-5QTP")
+        match = FilenameMatcher().search_all(
+            self._entry("39-00 legacy project.pdf"), [parse_query("39-0097-5QTP")]
         )
         self.assertEqual(match, [])
 
     def test_prefix_fallback_accepts_8_compact_chars_and_75_percent(self) -> None:
-        match = FilenameMatcher().search(
-            self._entry("39-0097-5Q candidate.pdf"), parse_query("39-0097-5QTP")
+        match = FilenameMatcher().search_all(
+            self._entry("39-0097-5Q candidate.pdf"), [parse_query("39-0097-5QTP")]
         )
         self.assertTrue(match)
         self.assertEqual(match[0].match_type, "filename")
@@ -105,8 +105,8 @@ class FilenameMatcherTests(unittest.TestCase):
     def test_full_match_preferred_over_prefix_fallback(self) -> None:
         # When the whole term is present, the normal (higher) partial hit is used,
         # not the prefix fallback.
-        match = FilenameMatcher().search(
-            self._entry("ID285TH1_report.txt"), parse_query("ID285")
+        match = FilenameMatcher().search_all(
+            self._entry("ID285TH1_report.txt"), [parse_query("ID285")]
         )
         self.assertTrue(match)
         self.assertEqual(match[0].match_type, "filename")
@@ -116,8 +116,8 @@ class FilenameMatcherTests(unittest.TestCase):
     def test_separator_insensitive_matches_across_punctuation(self) -> None:
         # A hyphenated query finds a spaced file (same digits, different
         # separators). Loose-equal stem => scored as a full exact hit.
-        match = FilenameMatcher().search(
-            self._entry("558 2 30196.txt"), parse_query("558-2-30196")
+        match = FilenameMatcher().search_all(
+            self._entry("558 2 30196.txt"), [parse_query("558-2-30196")]
         )
         self.assertTrue(match)
         self.assertEqual(match[0].match_type, "filename")
@@ -126,27 +126,27 @@ class FilenameMatcherTests(unittest.TestCase):
 
     def test_separator_insensitive_underscore_and_concatenated(self) -> None:
         entry = self._entry("558-2-30196.pdf")
-        self.assertTrue(FilenameMatcher().search(entry, parse_query("558_2_30196")))
-        self.assertTrue(FilenameMatcher().search(entry, parse_query("558230196")))
+        self.assertTrue(FilenameMatcher().search_all(entry, [parse_query("558_2_30196")]))
+        self.assertTrue(FilenameMatcher().search_all(entry, [parse_query("558230196")]))
 
     def test_separator_insensitive_matches_unicode_dash(self) -> None:
         dash = "\N{EN DASH}"
-        match = FilenameMatcher().search(
+        match = FilenameMatcher().search_all(
             self._entry(f"558{dash}2{dash}30196 drawing.pdf"),
-            parse_query("558-2-30196"),
+            [parse_query("558-2-30196")],
         )
         self.assertTrue(match)
 
     def test_tool_id_matches_with_separators(self) -> None:
-        match = FilenameMatcher().search(
-            self._entry("ID-284-TH1 thermistor report.pdf"), parse_query("ID284TH1")
+        match = FilenameMatcher().search_all(
+            self._entry("ID-284-TH1 thermistor report.pdf"), [parse_query("ID284TH1")]
         )
         self.assertTrue(match)
 
     def test_normal_phrase_not_identifier_normalised(self) -> None:
-        match = FilenameMatcher().search(
+        match = FilenameMatcher().search_all(
             self._entry("deliverypressure_report.pdf"),
-            parse_query('"delivery pressure"'),
+            [parse_query('"delivery pressure"')],
         )
         self.assertEqual(match, [])
 
@@ -161,8 +161,8 @@ class FilenameMatcherTests(unittest.TestCase):
 
     def test_separator_insensitive_requires_same_digits(self) -> None:
         # "5582030196" has an extra 0 -> a genuinely different number -> no match.
-        match = FilenameMatcher().search(
-            self._entry("558-2-30196.pdf"), parse_query("5582030196")
+        match = FilenameMatcher().search_all(
+            self._entry("558-2-30196.pdf"), [parse_query("5582030196")]
         )
         self.assertEqual(match, [])
 
@@ -171,8 +171,8 @@ class FilenameMatcherTests(unittest.TestCase):
         folder.mkdir()
         path = folder / "report.pdf"
         path.write_text("x", encoding="utf-8")
-        match = FilenameMatcher().search(
-            FileEntry.from_path(path), parse_query("558230196")
+        match = FilenameMatcher().search_all(
+            FileEntry.from_path(path), [parse_query("558230196")]
         )
         self.assertTrue(match)
         self.assertEqual(match[0].match_type, "folder")
@@ -183,7 +183,7 @@ class FilenameMatcherTests(unittest.TestCase):
         # touch the filesystem (critical for speed on network drives).
         entry = FileEntry(path=self.dir / "reprime.txt", size_bytes=5, mtime=0.0)
         with patch("os.stat") as stat_mock:
-            FilenameMatcher().search(entry, parse_query("reprime"))
+            FilenameMatcher().search_all(entry, [parse_query("reprime")])
         stat_mock.assert_not_called()
 
     def test_non_matching_file_does_not_scan_each_parent_folder(self) -> None:
@@ -193,7 +193,7 @@ class FilenameMatcherTests(unittest.TestCase):
         path = self.dir / "a" / "b" / "c" / "d" / "e" / "other.txt"
         entry = FileEntry(path=path, size_bytes=5, mtime=0.0)
         with patch("drive_search.matchers.filename._matching_folder") as folder_mock:
-            matches = FilenameMatcher().search(entry, parse_query("reprime"))
+            matches = FilenameMatcher().search_all(entry, [parse_query("reprime")])
 
         self.assertEqual(matches, [])
         folder_mock.assert_not_called()
@@ -203,7 +203,7 @@ class FilenameMatcherTests(unittest.TestCase):
         entry = FileEntry(
             path=self.dir / "reprime.txt", size_bytes=10, mtime=-11112567670.0
         )
-        matches = FilenameMatcher().search(entry, parse_query("reprime"))
+        matches = FilenameMatcher().search_all(entry, [parse_query("reprime")])
         self.assertTrue(matches)
         self.assertIsInstance(matches[0].modified, datetime)
 
@@ -213,8 +213,8 @@ class FilenameMatcherTests(unittest.TestCase):
         folder.mkdir(parents=True)
         path = folder / "Electrical Report.pdf"
         path.write_text("x", encoding="utf-8")
-        matches = FilenameMatcher().search(
-            FileEntry.from_path(path), parse_query("39-0097-5010")
+        matches = FilenameMatcher().search_all(
+            FileEntry.from_path(path), [parse_query("39-0097-5010")]
         )
         self.assertTrue(matches)
         self.assertEqual(matches[0].match_type, "folder")
@@ -229,8 +229,8 @@ class FilenameMatcherTests(unittest.TestCase):
         folder.mkdir()
         path = folder / "39-0097-5010 report.pdf"
         path.write_text("x", encoding="utf-8")
-        matches = FilenameMatcher().search(
-            FileEntry.from_path(path), parse_query("39-0097-5010")
+        matches = FilenameMatcher().search_all(
+            FileEntry.from_path(path), [parse_query("39-0097-5010")]
         )
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0].match_type, "filename")
@@ -255,14 +255,14 @@ class StrictnessTests(unittest.TestCase):
         entry = self._entry("ID285TH1.txt")
         query = parse_query("ID285TH12")
         # Balanced (default) surfaces the shorter existing prefix...
-        self.assertTrue(FilenameMatcher().search(entry, query))
+        self.assertTrue(FilenameMatcher().search_all(entry, [query]))
         # ...but Exact requires the whole term, so nothing matches.
         exact = FilenameMatcher(strictness_by_label("Exact"))
-        self.assertEqual(exact.search(entry, query), [])
+        self.assertEqual(exact.search_all(entry, [query]), [])
 
     def test_exact_still_matches_whole_terms(self) -> None:
         exact = FilenameMatcher(strictness_by_label("Exact"))
-        match = exact.search(self._entry("reprime.txt"), parse_query("reprime"))
+        match = exact.search_all(self._entry("reprime.txt"), [parse_query("reprime")])
         self.assertTrue(match)
         self.assertEqual(match[0].score, SCORE_FILENAME_EXACT)
 
@@ -271,17 +271,17 @@ class StrictnessTests(unittest.TestCase):
         # (>= 10 chars / 90%) does not.
         entry = self._entry("39-0097-5Q candidate.pdf")
         query = parse_query("39-0097-5QTP")
-        self.assertTrue(FilenameMatcher().search(entry, query))
+        self.assertTrue(FilenameMatcher().search_all(entry, [query]))
         strict = FilenameMatcher(strictness_by_label("Strict"))
-        self.assertEqual(strict.search(entry, query), [])
+        self.assertEqual(strict.search_all(entry, [query]), [])
 
     def test_relaxed_accepts_a_prefix_balanced_rejects(self) -> None:
         # "ABCD1" is only 5/8 compact chars (62.5%): below Balanced's 8-char
         # floor, but within Relaxed's (>= 5 chars / 60%).
         entry = self._entry("ABCD1.txt")
         query = parse_query("ABCD1234")
-        self.assertEqual(FilenameMatcher().search(entry, query), [])
-        relaxed = FilenameMatcher(strictness_by_label("Relaxed")).search(entry, query)
+        self.assertEqual(FilenameMatcher().search_all(entry, [query]), [])
+        relaxed = FilenameMatcher(strictness_by_label("Relaxed")).search_all(entry, [query])
         self.assertTrue(relaxed)
         self.assertEqual(relaxed[0].location, "name ~ ABCD1")
         self.assertAlmostEqual(relaxed[0].score, SCORE_FILENAME_PARTIAL * 5 / 8)
@@ -289,41 +289,41 @@ class StrictnessTests(unittest.TestCase):
     def test_unknown_label_falls_back_to_default(self) -> None:
         entry = self._entry("ID285TH1.txt")
         query = parse_query("ID285TH12")
-        default = FilenameMatcher().search(entry, query)
-        fallback = FilenameMatcher(strictness_by_label("nonsense")).search(entry, query)
+        default = FilenameMatcher().search_all(entry, [query])
+        fallback = FilenameMatcher(strictness_by_label("nonsense")).search_all(entry, [query])
         self.assertEqual(len(default), len(fallback))
         self.assertTrue(fallback)
 
     def test_exact_matches_whole_word_not_substring(self) -> None:
         # A lone "G" must match a standalone "G", not the "g" inside a word.
         exact = FilenameMatcher(strictness_by_label("Exact"))
-        self.assertTrue(exact.search(self._entry("Report Issue G.pdf"), parse_query("G")))
-        self.assertEqual(exact.search(self._entry("OJ PQ Rig.pdf"), parse_query("G")), [])
+        self.assertTrue(exact.search_all(self._entry("Report Issue G.pdf"), [parse_query("G")]))
+        self.assertEqual(exact.search_all(self._entry("OJ PQ Rig.pdf"), [parse_query("G")]), [])
         self.assertEqual(
-            exact.search(self._entry("meeting notes.pdf"), parse_query("G")), []
+            exact.search_all(self._entry("meeting notes.pdf"), [parse_query("G")]), []
         )
 
     def test_balanced_still_matches_substring_inside_word(self) -> None:
         # Contrast with Exact: the default level matches "G" inside "Rig".
         self.assertTrue(
-            FilenameMatcher().search(self._entry("OJ PQ Rig.pdf"), parse_query("G"))
+            FilenameMatcher().search_all(self._entry("OJ PQ Rig.pdf"), [parse_query("G")])
         )
 
     def test_exact_keeps_identifier_separator_insensitivity(self) -> None:
         # Whole-word Exact is still separator-insensitive for part numbers.
         exact = FilenameMatcher(strictness_by_label("Exact"))
         self.assertTrue(
-            exact.search(self._entry("39 0097 5QTP.pdf"), parse_query("39-0097-5QTP"))
+            exact.search_all(self._entry("39 0097 5QTP.pdf"), [parse_query("39-0097-5QTP")])
         )
         self.assertTrue(
-            exact.search(self._entry("3900975QTP.pdf"), parse_query("39-0097-5QTP"))
+            exact.search_all(self._entry("3900975QTP.pdf"), [parse_query("39-0097-5QTP")])
         )
 
     def test_exact_rejects_identifier_inside_longer_token(self) -> None:
         # A part number embedded in a longer alphanumeric run is not a whole word.
         exact = FilenameMatcher(strictness_by_label("Exact"))
         self.assertEqual(
-            exact.search(self._entry("X39-0097-5QTPZ.pdf"), parse_query("39-0097-5QTP")),
+            exact.search_all(self._entry("X39-0097-5QTPZ.pdf"), [parse_query("39-0097-5QTP")]),
             [],
         )
 
@@ -332,8 +332,8 @@ class StrictnessTests(unittest.TestCase):
         folder.mkdir()
         path = folder / "report.pdf"
         path.write_text("x", encoding="utf-8")
-        match = FilenameMatcher(strictness_by_label("Exact")).search(
-            FileEntry.from_path(path), parse_query("G")
+        match = FilenameMatcher(strictness_by_label("Exact")).search_all(
+            FileEntry.from_path(path), [parse_query("G")]
         )
         self.assertTrue(match)
         self.assertEqual(match[0].match_type, "folder")

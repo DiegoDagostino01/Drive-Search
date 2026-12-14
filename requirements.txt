@@ -2,7 +2,7 @@
 # Install with:  pip install -r requirements.txt
 # Test fixtures and parity references also need python-docx and python-pptx:
 #   pip install -e .[dev]
-PyMuPDF>=1.24
+PyMuPDF>=1.24.3
 python-calamine>=0.9.0
 lxml>=6.1.1
 openpyxl>=3.1

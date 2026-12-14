@@ -39,8 +39,8 @@ class OccurrenceCapPerNeedleTests(unittest.TestCase):
 
     def test_late_needle_found_after_frequent_early_needle(self) -> None:
         path = _write_valve_pump(self.dir)
-        matches = TextMatcher().search(
-            FileEntry.from_path(path), parse_query("valve pump")
+        matches = TextMatcher().search_all(
+            FileEntry.from_path(path), [parse_query("valve pump")]
         )
         self.assertIn("pump", {m.needle for m in matches})
 
@@ -50,21 +50,20 @@ class OccurrenceCapPerNeedleTests(unittest.TestCase):
             parse_query("valve pump"),
             root=self.dir,
             content=True,
-            show_progress=False,
         )
         self.assertIn(path, {m.path for m in results})
 
     def test_single_needle_repeated_is_capped_per_needle(self) -> None:
         path = self.dir / "repeat.txt"
         path.write_text("reprime " * 100 + "\n", encoding="utf-8")
-        matches = TextMatcher().search(FileEntry.from_path(path), parse_query("reprime"))
+        matches = TextMatcher().search_all(FileEntry.from_path(path), [parse_query("reprime")])
         self.assertEqual(len(matches), MAX_OCCURRENCES_PER_NEEDLE)
 
     def test_multi_needle_file_reaches_content_cap_when_hits_suffice(self) -> None:
         path = self.dir / "both.txt"
         path.write_text("valve pump " * 8 + "\n", encoding="utf-8")
         query = parse_query("valve pump")
-        matches = TextMatcher().search(FileEntry.from_path(path), query)
+        matches = TextMatcher().search_all(FileEntry.from_path(path), [query])
         self.assertGreaterEqual(len(matches), 5)
         ranked = rank(matches, query, now=datetime(2100, 1, 1))
         self.assertEqual(ranked[0].score, SCORE_CONTENT_CAP)
@@ -72,24 +71,24 @@ class OccurrenceCapPerNeedleTests(unittest.TestCase):
     def test_repeated_needle_counts_each_occurrence_once(self) -> None:
         path = self.dir / "single.txt"
         path.write_text("valve\n", encoding="utf-8")
-        matches = TextMatcher().search(FileEntry.from_path(path), parse_query("valve valve"))
+        matches = TextMatcher().search_all(FileEntry.from_path(path), [parse_query("valve valve")])
         self.assertEqual(len(matches), 1)
 
     def test_case_sensitive_query_rejects_other_case(self) -> None:
         path = self.dir / "case.txt"
         path.write_text("Valve\n", encoding="utf-8")
         entry = FileEntry.from_path(path)
-        self.assertEqual(len(TextMatcher().search(entry, parse_query("valve"))), 1)
+        self.assertEqual(len(TextMatcher().search_all(entry, [parse_query("valve")])), 1)
         self.assertEqual(
-            TextMatcher().search(entry, parse_query("valve", case_sensitive=True)),
+            TextMatcher().search_all(entry, [parse_query("valve", case_sensitive=True)]),
             [],
         )
 
     def test_parser_error_keeps_matches_collected_so_far(self) -> None:
         path = self.dir / "partial.txt"
         path.write_text("valve\n", encoding="utf-8")
-        matches = _FailsAfterFirstSegment().search(
-            FileEntry.from_path(path), parse_query("valve")
+        matches = _FailsAfterFirstSegment().search_all(
+            FileEntry.from_path(path), [parse_query("valve")]
         )
         self.assertEqual(len(matches), 1)
 

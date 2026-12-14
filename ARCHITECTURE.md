@@ -64,10 +64,10 @@ validation and coordination logic to run in ordinary unit tests.
 | `drive_search/config.py` | Holds traversal limits, extension categories, scoring values, and match-strictness levels. |
 | `drive_search/paths.py` | Provides Windows long-path conversion and filesystem checks for local and UNC paths. |
 | `drive_search/scanner.py` | Lazily yields filtered `FileEntry` objects using serial or concurrent directory traversal. |
-| `drive_search/matchers/base.py` | Defines matcher contracts and shared text and engineering-identifier matching helpers. |
+| `drive_search/matchers/base.py` | Defines the `ContentMatcher` base class and shared text and engineering-identifier matching helpers. |
 | `drive_search/matchers/filename.py` | Matches query needles against filenames and parent folders. |
 | `drive_search/matchers/*.py` | Extracts searchable segments from text, PDF, modern Office, and legacy OLE Office files. |
-| `drive_search/matchers/__init__.py` | Owns the ordered, stateless content-matcher registry and extension lookup. |
+| `drive_search/matchers/__init__.py` | Owns the stateless content-matcher registry, keyed by file suffix. |
 | `drive_search/main.py` | Runs the end-to-end search pipeline and exposes callback-based progress, cancellation, and live matches. |
 | `drive_search/ranker.py` | Enforces per-query AND coverage, combines match evidence, scores files, and sorts results. |
 | `drive_search/exporter.py` | Renders console output and writes formula-injection-safe CSV or Excel files. |
@@ -135,8 +135,8 @@ sequenceDiagram
 ## Extension Points
 
 To support a new content format, add a stateless `ContentMatcher` implementation
-under `drive_search/matchers/`, declare its extensions, and register one instance
-in `_CONTENT_MATCHERS`. The orchestration, ranking, CLI, and GUI require no
+under `drive_search/matchers/`, declare its extensions, and add one instance to
+the `_BY_SUFFIX` registry. The orchestration, ranking, CLI, and GUI require no
 format-specific changes.
 
 User-interface features should continue to call `SearchViewModel` or

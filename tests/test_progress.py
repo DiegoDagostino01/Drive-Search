@@ -27,7 +27,6 @@ class ProgressReportingTests(unittest.TestCase):
             parse_query("reprime"),
             root=self.root,
             content=False,
-            show_progress=False,
             on_progress=events.append,
         )
         self.assertTrue(events)
@@ -42,7 +41,6 @@ class ProgressReportingTests(unittest.TestCase):
             parse_query("reprime"),
             root=self.root,
             content=True,
-            show_progress=False,
             on_progress=events.append,
         )
         reading = [event for event in events if event.phase == "reading"]
@@ -54,13 +52,12 @@ class ProgressReportingTests(unittest.TestCase):
 
     def test_callback_does_not_change_results(self) -> None:
         baseline = run_search(
-            parse_query("reprime"), root=self.root, content=True, show_progress=False
+            parse_query("reprime"), root=self.root, content=True
         )
         with_callback = run_search(
             parse_query("reprime"),
             root=self.root,
             content=True,
-            show_progress=False,
             on_progress=lambda event: None,
         )
         # Compare result *sets*: both runs walk the tree in (order-of-entry)
@@ -75,7 +72,6 @@ class ProgressReportingTests(unittest.TestCase):
             parse_query("reprime"),
             root=self.root,
             content=False,
-            show_progress=False,
             should_cancel=lambda: True,
         )
         self.assertEqual(results, [])
@@ -88,13 +84,12 @@ class ProgressReportingTests(unittest.TestCase):
             return calls["n"] > 3  # let a few iterations through, then stop
 
         full = run_search(
-            parse_query("reprime"), root=self.root, content=False, show_progress=False
+            parse_query("reprime"), root=self.root, content=False
         )
         partial = run_search(
             parse_query("reprime"),
             root=self.root,
             content=False,
-            show_progress=False,
             should_cancel=cancel,
         )
         self.assertLessEqual(len(partial), len(full))
@@ -105,7 +100,6 @@ class ProgressReportingTests(unittest.TestCase):
             parse_query("reprime"),
             root=self.root,
             content=False,
-            show_progress=False,
             on_progress=lambda event: currents.append(event.current),
         )
         self.assertTrue(any(currents))
@@ -116,7 +110,6 @@ class ProgressReportingTests(unittest.TestCase):
             parse_query("reprime"),
             root=self.root,
             content=True,
-            show_progress=False,
             on_match=lambda batch: streamed.extend(batch),
         )
         streamed_paths = {match.path for match in streamed}
@@ -147,7 +140,6 @@ class SearchResilienceTests(unittest.TestCase):
                 parse_query("reprime"),
                 root=self.root,
                 content=True,
-                show_progress=False,
             )
 
         names = {match.path.name for match in results}
@@ -175,7 +167,6 @@ class MultiRootSearchTests(unittest.TestCase):
             parse_query("reprime"),
             roots=[self.root_a, self.root_b],
             content=False,
-            show_progress=False,
         )
         names = {match.path.name for match in results}
         self.assertIn("alpha_reprime.txt", names)
@@ -186,7 +177,6 @@ class MultiRootSearchTests(unittest.TestCase):
             parse_query("reprime"),
             root=self.root_a,
             content=False,
-            show_progress=False,
         )
         names = {match.path.name for match in results}
         self.assertIn("alpha_reprime.txt", names)
@@ -221,7 +211,6 @@ class LiveStreamCoverageTests(unittest.TestCase):
             parse_query("alpha beta"),
             root=self.root,
             content=False,
-            show_progress=False,
             on_match=lambda batch: streamed.extend(batch),
         )
         streamed_names = {m.path.name for m in streamed}
@@ -241,7 +230,6 @@ class LiveStreamCoverageTests(unittest.TestCase):
             parse_query("39-0097-5QTP Issue G"),
             root=self.root,
             content=False,
-            show_progress=False,
             on_match=lambda batch: streamed.extend(batch),
         )
         self.assertEqual(
@@ -260,7 +248,6 @@ class LiveStreamCoverageTests(unittest.TestCase):
             parse_query("reprime pump"),
             root=self.root,
             content=True,
-            show_progress=False,
             on_match=lambda batch: streamed.extend(batch),
         )
         streamed_names = [m.path.name for m in streamed]
