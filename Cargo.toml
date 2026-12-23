@@ -1,0 +1,42 @@
+[package]
+name = "drive-search"
+version = "2.0.0"
+edition = "2024"
+description = "Search local and network drives by filename and file content, ranked and exportable."
+license = "MIT"
+default-run = "drive-search"
+
+[dependencies]
+anyhow = "1"
+calamine = { version = "0.40", features = ["chrono"] }
+cfb = "0.17"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+crossbeam-channel = "0.5"
+csv = "1"
+encoding_rs = "0.8"
+flate2 = "1"
+log = { version = "0.4", features = ["std"] }
+pdf_oxide = { version = "0.3", default-features = false, features = ["legacy-crypto"] }
+redb = "5"
+regex = "1"
+rfd = { version = "0.18", default-features = false }
+roxmltree = "0.21"
+rust_xlsxwriter = "0.107"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility", "raw-window-handle-06"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Power", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

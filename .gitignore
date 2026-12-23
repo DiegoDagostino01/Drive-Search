@@ -1,27 +1,8 @@
-# Python cache
-__pycache__/
-**/__pycache__/
-*.py[cod]
-*$py.class
-
-# Virtual environments
-.venv/
-venv/
-env/
+# Rust build output
+target/
 
 # VS Code local config
 .vscode/
-
-# Build/package output
-build/
-dist/
-*.egg-info/
-
-# Test/cache output
-.pytest_cache/
-.mypy_cache/
-.coverage
-htmlcov/
 
 # Logs
 *.log

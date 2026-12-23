@@ -4,6 +4,65 @@ Release-facing changes for **Drive Search**, newest first.
 
 ---
 
+## V2.00.00 — 2026-12-23
+
+Rewritten in Rust. The app is now a single program that needs no Python. The
+reasons for the changes below are in `AUDIT.md`.
+
+### Fixed
+- Files over 50 MB are found by name. They used to be ignored completely.
+- Part numbers inside files match whatever their separators, and **Match: Exact**
+  applies inside files too. Both used to work for names only.
+- Word headers, footers, footnotes, comments, text boxes, content controls and
+  tracked insertions are searched, as are PowerPoint groups and speaker notes.
+- Phrases are found across line breaks and table cells.
+- UTF-16 and older Windows text files are read correctly, as are numbers and dates
+  in `.xls` files.
+- Backslashes and apostrophes can be searched for.
+- Export no longer fails on unusual characters in a document.
+- The index can be used when searching the whole of `C:\`.
+- Files whose details cannot be read while folders are listed are counted. They
+  used to be skipped without saying.
+
+### Added
+- After every search the app says what it could not search: unreadable files, PDFs
+  without text, files over the size limit, online-only files and folders without
+  access.
+- **Not searched…** opens a list of those files and folders, and why (the first
+  1,000 of each kind). Excel exports get a second sheet, `Not searched`; CSV is
+  unchanged. On the command line, `--verbose` prints the list. A list that was cut
+  says so.
+- The summary says when the index could not be used, and why.
+- A preview under the table shows the selected file's full path and why it
+  matched.
+- Right-click a result (or press Shift+F10) for **Open**, **Show in folder** and
+  **Copy path**. Ctrl+C also copies the path.
+- Click a column heading to sort. Only the best 1,000 results of each search are
+  kept, so sorting by Modified sorts those.
+- Folders, options and ticked file types are remembered. **Recent** lists the last
+  20 searches and can clear them. All are stored in
+  `%LOCALAPPDATA%\drive_search\settings.json`.
+- The size limit for searching inside files can be set in the window.
+- `.docm`, `.dotx`, `.dotm`, `.xlsm`, `.xltx`, `.xltm`, `.pptm`, `.ppsx` and
+  `.potx` files are searched inside.
+- `;` separates searches on the command line as well.
+- Folders can be given to the desktop app as arguments, for example in a shortcut.
+
+### Changed
+- The limit for searching inside files is 20 MB instead of 5 MB. On a project
+  folder with 3,536 documents, 80 were too large instead of 225, and the search
+  took about twice as long (roughly 3-4 minutes instead of 1.5-2).
+- Online-only files (OneDrive and similar) are no longer opened, because opening
+  downloads them. They are found by name, searched through the index if it already
+  has their text, and counted if not. **Read online-only files** in the window, or
+  `--read-online`, reads them.
+- Scores differ slightly: a spreadsheet cell counts once instead of three times.
+- The command line lists each result's full path instead of drawing a table.
+- `--processes` has no effect. `--max-size` has no default.
+- The index has a new format and is rebuilt on first use. **Clear index** also
+  deletes the old one.
+
+---
 ## V1.01.00 — 2026-10-27
 
 ### Added

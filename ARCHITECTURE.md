@@ -1,155 +1,72 @@
 # Architecture
 
-## Overview
-
-`drive-search` is a Python 3.11+ application that searches local, mapped, and
-UNC folders by filename and supported file contents. The command-line interface
-and optional PySide6 desktop interface share one search engine and the same
-plain Python data models.
-
-The central operation is `drive_search.main.run_search()`. It coordinates lazy
-filesystem traversal, filename and content matching, ranking, progress updates,
-cancellation, and live result callbacks. User interfaces validate and translate
-input, call this operation, and render or export its returned `Match` objects.
-
-## Entry Points
-
-| Command | Entry point | Purpose |
-| --- | --- | --- |
-| `drive-search` | `drive_search.cli:main` | Parse CLI arguments, run a search, and print or export results. |
-| `python -m drive_search` | `drive_search.__main__` | Module form of the CLI. |
-| `drive-search-gui` | `drive_search.gui.app:main` | Start the PySide6 desktop application. |
-| `python -m drive_search.gui` | `drive_search.gui.__main__` | Module form of the desktop application. |
-| `python run_gui.py` | `run_gui.py` | Source-tree GUI launcher. |
-
-## Dependency Direction
+One Rust library (the engine) with two thin front ends. For a visual tour, open
+[the architecture showcase](<Drive_Search_Architecture_Showcase 1.html>) in a browser.
 
 ```mermaid
 flowchart TD
-    CLI[CLI<br/>cli.py] --> Engine[Search orchestration<br/>main.py]
-    CLI --> Export[Output adapters<br/>exporter.py]
-
-    Window[Qt presentation<br/>gui/main_window.py] --> Worker[Qt background bridge<br/>gui/worker.py]
-    Window --> ViewModel[Qt-free GUI coordinator<br/>gui/viewmodel.py]
-    Worker --> ViewModel
-    ViewModel --> Engine
-    ViewModel --> Export
-
-    Engine --> Scanner[Filesystem traversal<br/>scanner.py]
-    Engine --> Registry[Matcher registry<br/>matchers/__init__.py]
-    Engine --> Ranker[Ranking<br/>ranker.py]
-
-    Scanner --> Models[Shared models and query parsing<br/>models.py]
-    Registry --> Matchers[Filename and content matchers<br/>matchers/*.py]
-    Matchers --> Models
-    Ranker --> Models
-    Export --> Models
-
-    Models --> Paths[Windows-safe paths<br/>paths.py]
-    Engine --> Config[Configuration<br/>config.py]
-    Scanner --> Config
-    Matchers --> Config
+    CLI[main.rs<br/>command line] --> Engine
+    GUI[bin/drive-search-gui.rs + ui/main.slint<br/>desktop app] --> Engine
+    CLI & GUI --> Export[export.rs]
+    GUI --> Settings[settings.rs]
+    Engine[engine.rs<br/>pipeline] --> Scanner[scanner.rs]
+    Scanner -->|GapLog| Engine
+    Engine --> Matching[matching.rs]
+    Engine --> Extract[extract.rs]
+    Engine --> Index[index.rs]
+    Engine --> Rank[rank.rs]
+    Matching --> Query[query.rs]
+    Index --> Extract
 ```
 
-Dependencies point inward toward plain Python engine modules. PySide6 is
-confined to `drive_search/gui/` and remains optional; the engine and CLI do not
-import it. `SearchViewModel` deliberately contains no Qt types, allowing its
-validation and coordination logic to run in ordinary unit tests.
-
-## Module Map
-
-| Module | Responsibility |
+| File | Responsibility |
 | --- | --- |
-| `drive_search/models.py` | Defines `FileEntry`, `Match`, `SearchProgress`, and `SearchQuery`; parses single and semicolon-separated queries. |
-| `drive_search/config.py` | Holds traversal limits, extension categories, scoring values, and match-strictness levels. |
-| `drive_search/paths.py` | Provides Windows long-path conversion and filesystem checks for local and UNC paths. |
-| `drive_search/scanner.py` | Lazily yields filtered `FileEntry` objects using serial or concurrent directory traversal. |
-| `drive_search/matchers/base.py` | Defines the `ContentMatcher` base class and shared text and engineering-identifier matching helpers. |
-| `drive_search/matchers/filename.py` | Matches query needles against filenames and parent folders. |
-| `drive_search/matchers/*.py` | Extracts searchable segments from text, PDF, modern Office, and legacy OLE Office files. |
-| `drive_search/matchers/__init__.py` | Owns the stateless content-matcher registry, keyed by file suffix. |
-| `drive_search/main.py` | Runs the end-to-end search pipeline and exposes callback-based progress, cancellation, and live matches. |
-| `drive_search/ranker.py` | Enforces per-query AND coverage, combines match evidence, scores files, and sorts results. |
-| `drive_search/exporter.py` | Renders console output and writes formula-injection-safe CSV or Excel files. |
-| `drive_search/cli.py` | Adapts command-line arguments and exit codes to the shared engine. |
-| `drive_search/gui/viewmodel.py` | Validates GUI input, builds engine arguments, and returns plain `SearchOutcome` data. |
-| `drive_search/gui/worker.py` | Runs the viewmodel on a `QThread`, throttles updates, and emits Qt signals. |
-| `drive_search/gui/main_window.py` | Collects input, controls searches, and renders live and final results. |
-| `drive_search/gui/app.py` | Configures logging and starts the Qt application. |
-| `drive_search/power.py` | Provides the reference-counted Windows keep-awake lock used during GUI searches. |
+| `src/query.rs` | Parses the search text; compiles each word into one pattern for names and one for contents |
+| `src/scanner.rs` | Lists folders on several threads; reports what it cannot list to `engine::GapLog` |
+| `src/matching.rs` | Matches names, folders and extracted text; builds snippets |
+| `src/extract.rs` | Turns file bytes into located text, per format |
+| `src/rank.rs` | Scores one file; sorts results |
+| `src/index.rs` | Optional cache of extracted text |
+| `src/engine.rs` | Ties these together: threads, cancelling, progress, limits |
+| `src/export.rs` | CSV and Excel output |
+| `src/settings.rs` | What the desktop app remembers between runs (`settings.json`) |
+| `src/filetypes.rs` | Extension groups for the desktop app's "File types" filter |
+| `src/logging.rs` | Log to stderr (command line) or a file (desktop app) |
 
-## Search Flow
+Only the desktop binary knows about Slint. Both front ends call
+`engine::run_search` and receive `Event`s while it runs and an `Outcome` at the end.
 
-```mermaid
-sequenceDiagram
-    participant UI as CLI or GUI
-    participant Engine as run_search
-    participant Scan as scanner.iter_files
-    participant Name as FilenameMatcher
-    participant Content as ContentMatcher
-    participant Rank as rank_multi
+## How a search runs
 
-    UI->>Engine: parsed query, roots, filters, limits
-    Engine->>Scan: stream candidate files
-    loop each FileEntry
-        Scan-->>Engine: path, size, modification time
-        Engine->>Name: match all queries
-        Engine-->>UI: optional live matches and progress
-        opt content search and supported size/type
-            Engine->>Content: submit extraction and matching
-        end
-    end
-    Content-->>Engine: content matches
-    Engine-->>UI: optional live matches and progress
-    Engine->>Rank: aggregate, enforce AND coverage, score, sort
-    Rank-->>UI: ranked Match list
-```
+1. Scan threads list folders and send one batch per folder through a bounded queue.
+2. The search thread matches names. Files that need reading go to a pool of reader
+   threads, four per reader at most, which keeps memory bounded.
+3. A reader takes the text from the index or the file, and matches it.
+4. The search thread scores each file **once**, when everything about it is known.
+   Live results are therefore the final results, just not yet sorted.
 
-1. The adapter parses user input into one or more `SearchQuery` objects.
-2. `iter_files()` traverses every root lazily, filtering skipped directories,
-   extensions, lock files, and oversized files. It captures size and modified
-   time once to avoid repeated network-drive metadata calls.
-3. Filename matching runs inline as files arrive. Supported content files are
-   submitted to a thread pool by default, or an explicitly requested process
-   pool for CPU-heavy parsing.
-4. Content matchers expose document text as located segments such as a line,
-   page, slide, paragraph, or worksheet cell.
-5. `rank_multi()` keeps files that satisfy every term or phrase in a query,
-   combines their evidence, and returns score-descending results.
-6. The CLI prints or exports the final list. The GUI also receives throttled
-   progress and live-match callbacks while the worker thread keeps Qt responsive.
+## Rules worth keeping
 
-## Concurrency And Resilience
+- **Never miss silently.** Anything that is not searched must be recorded in
+  `engine::GapLog`, which counts every gap and lists the first 1,000 of each kind.
+  The counts reach both front ends in `engine::Counts`, and the list in
+  `Outcome::gaps`.
+- **Files are untrusted.** Parsers run inside `catch_unwind` on a 64 MB stack.
+  Limit what is really unpacked, not what a header claims, and limit recursion.
+- **Cancelling never waits for a file.** Reads in progress finish in the background.
+- **Dialogs are asynchronous** in the desktop app; the reason is noted in the code.
+- Raise `extract::VERSION` when extraction gives different text for the same file.
+  It is part of the index file's name, so old text is no longer used.
 
-- Directory scanning uses a bounded producer/consumer queue. One worker gives a
-  deterministic depth-first walk; multiple workers overlap network latency.
-- Content extraction uses threads by default. The optional process count takes
-  precedence when process-based parsing is requested.
-- A shared byte budget bounds concurrent content reads to reduce peak memory.
-- Cancellation is cooperative and checked during scanning and content result
-  collection. Completed matches are ranked and returned after cancellation.
-- Permission failures, disappearing files, corrupt documents, and invalid file
-  timestamps are isolated so one file cannot abort a search.
-- Windows extended-length paths are used for deep local and UNC trees.
+## Adding a file format
 
-## Extension Points
+Add a variant to `extract::Format`, its extensions to `Format::of`, and a function
+that sends `Segment`s, called from `extract::extract`. If the file is a zip archive,
+add it to `Format::is_zipped`, which sizes the memory estimate. If the extension is
+missing from the desktop app's filter, add it to `filetypes::GROUPS`.
 
-To support a new content format, add a stateless `ContentMatcher` implementation
-under `drive_search/matchers/`, declare its extensions, and add one instance to
-the `_BY_SUFFIX` registry. The orchestration, ranking, CLI, and GUI require no
-format-specific changes.
+## Building without Visual Studio
 
-User-interface features should continue to call `SearchViewModel` or
-`run_search()` rather than importing scanner or matcher internals. New shared
-search options belong in the plain engine API first, followed by thin CLI and
-GUI adapters.
-
-## Verification
-
-The test suite mirrors the module boundaries: scanner, query parsing, filename
-and content matchers, ranking, export security, path handling, orchestration,
-power management, and the Qt-free GUI viewmodel each have focused tests.
-
-```powershell
-python -m unittest discover -s tests
-```
+`.cargo/config.toml` selects the linker that comes with Rust. `build.rs` supplies
+the four system libraries that toolchain lacks. Both only affect
+`x86_64-pc-windows-gnullvm`.

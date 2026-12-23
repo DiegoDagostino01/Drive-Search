@@ -1,0 +1,5 @@
+# Lets the app build with only rustup (no Visual Studio, no C compiler) on the
+# x86_64-pc-windows-gnullvm toolchain. Other toolchains ignore this section.
+[target.x86_64-pc-windows-gnullvm]
+linker = "rust-lld"
+rustflags = ["-Clinker-flavor=ld.lld", "-Clink-self-contained=yes"]

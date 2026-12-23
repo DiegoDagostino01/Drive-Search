@@ -1,0 +1,459 @@
+import { AboutSlint, Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ProgressIndicator, ScrollView, StandardTableView, TextEdit } from "std-widgets.slint";
+
+export struct Folder { path: string, selected: bool }
+export struct Recent { title: string, query: string }
+export struct FileType { name: string, on: bool }
+export struct FileGroup { name: string, all: bool, types: [FileType] }
+
+// Slint can only copy from a text box, so a hidden one does it.
+component Clipboard inherits TextInput {
+    visible: false;
+    width: 0px;
+    height: 0px;
+    single-line: false;
+    public function put(text: string) {
+        self.text = text;
+        self.select-all();
+        self.copy();
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Drive Search";
+    preferred-width: 1040px;
+    preferred-height: 640px;
+    min-width: 900px;
+    min-height: 460px;
+    default-font-size: 13px;
+
+    in property <[Folder]> folders;
+    in property <[FileGroup]> file-groups;
+    in property <string> file-types-label: "All";
+    in property <string> index-text;
+    in property <[TableColumn]> columns;
+    in property <[[StandardListViewItem]]> rows;
+    in property <[Recent]> recent;
+    // The selected result: its full path and why it matched.
+    in-out property <string> preview;
+    in property <string> status: "Add folders and enter a search term to begin.";
+    in property <string> current-file;
+    in property <bool> searching;
+    in property <bool> stopping;
+    in property <bool> has-results;
+    in property <bool> has-gaps;
+    // Negative while the amount of work is unknown.
+    in property <float> progress: -1;
+
+    in-out property <string> query;
+    in-out property <bool> content;
+    in-out property <bool> use-index;
+    in-out property <bool> read-online;
+    in-out property <bool> case-sensitive;
+    in-out property <int> strictness: 2;
+    // A position in size-limit-names, always set from the saved settings.
+    in-out property <int> size-limit;
+    in property <[string]> strictness-names;
+    in property <[string]> size-limit-names;
+
+    callback help();
+    callback new-window();
+    callback add-folders();
+    callback toggle-folder(int);
+    callback remove-folders();
+    callback clear-folders();
+    callback set-type(int, int, bool);
+    callback set-group(int, bool);
+    callback clear-types();
+    callback show-index();
+    callback clear-index();
+    callback search();
+    callback stop();
+    callback export();
+    callback open-row(int);
+    callback row-pressed(int);
+    callback row-selected(int);
+    callback show-in-folder(int);
+    callback copy-path(int);
+    callback sort-by(int, bool);
+    callback show-recent();
+    callback clear-recent();
+    callback show-gaps();
+
+    // Rows are about to hold different files.
+    public function clear-selection() {
+        table.current-row = -1;
+        root.preview = "";
+        preview-box.content-y = 0px;
+    }
+
+    clipboard := Clipboard { }
+    public function copy-text(text: string) { clipboard.put(text); }
+
+    types-popup := PopupWindow {
+        property <int> group: 0;
+        x: types-button.absolute-position.x;
+        y: types-button.absolute-position.y + types-button.height + 2px;
+        width: 460px;
+        height: 330px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 4px;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Search only: " + root.file-types-label; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    Button { text: "All file types"; clicked => { root.clear-types(); } }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: start;
+                        for g[i] in root.file-groups: Rectangle {
+                            background: i == types-popup.group ? Palette.selection-background : transparent;
+                            border-radius: 3px;
+                            height: 25px;
+                            width: 170px;
+                            Text {
+                                x: 8px;
+                                text: g.name;
+                                color: i == types-popup.group ? Palette.selection-foreground : Palette.foreground;
+                            }
+                            TouchArea { clicked => { types-popup.group = i; } }
+                            accessible-role: button;
+                            accessible-label: g.name;
+                            accessible-action-default => { types-popup.group = i; }
+                        }
+                    }
+                    ScrollView {
+                        horizontal-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            padding-right: 12px;
+                            CheckBox {
+                                text: "Select all";
+                                checked: root.file-groups[types-popup.group].all;
+                                toggled => { root.set-group(types-popup.group, self.checked); }
+                            }
+                            for t[i] in root.file-groups[types-popup.group].types: CheckBox {
+                                text: t.name;
+                                checked: t.on;
+                                toggled => { root.set-type(types-popup.group, i, self.checked); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    index-popup := PopupWindow {
+        x: index-button.absolute-position.x;
+        y: index-button.absolute-position.y + index-button.height + 2px;
+        width: 290px;
+        height: 92px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 4px;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                Text { text: root.index-text; overflow: elide; }
+                HorizontalLayout {
+                    alignment: start;
+                    Button { text: "Clear index…"; clicked => { index-popup.close(); root.clear-index(); } }
+                }
+            }
+        }
+    }
+
+    FocusScope {
+        capture-key-pressed(event) => {
+            if (event.modifiers.control && event.text == "n") { root.new-window(); return accept; }
+            reject
+        }
+        recent-menu := ContextMenuArea {
+            x: 0px; y: 0px; width: 0px; height: 0px;
+            Menu {
+                for entry in root.recent: MenuItem {
+                    title: entry.title;
+                    activated => { root.query = entry.query; query-edit.focus(); }
+                }
+                if root.recent.length == 0: MenuItem { title: "No recent searches"; enabled: false; }
+                MenuSeparator { }
+                MenuItem { title: "Clear recent searches"; enabled: root.recent.length > 0; activated => { root.clear-recent(); } }
+            }
+        }
+        VerticalLayout {
+            // Positioned, so that the window does not take its size from the contents,
+            // which depend on the window's height.
+            x: 0px; y: 0px;
+            // Short windows give up some space so that the table stays usable.
+            property <bool> short: root.height < 600px;
+            padding: short ? 8px : 12px;
+            spacing: short ? 4px : 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Folders:"; vertical-alignment: center; horizontal-stretch: 1; }
+                Button { text: "Help"; clicked => { root.help(); } }
+                Button { text: "New search window"; clicked => { root.new-window(); } }
+                Rectangle { width: 8px; }
+                Button { text: "Add folders…"; enabled: !root.searching; clicked => { root.add-folders(); } }
+                Button { text: "Remove"; enabled: !root.searching; clicked => { root.remove-folders(); } }
+                Button { text: "Clear all"; enabled: !root.searching; clicked => { root.clear-folders(); } }
+            }
+            Rectangle {
+                height: root.height < 600px ? 48px : 92px;
+                border-width: 1px;
+                border-color: Palette.border;
+                border-radius: 4px;
+                ListView {
+                    x: 2px; y: 2px;
+                    width: parent.width - 4px;
+                    height: parent.height - 4px;
+                    for folder[i] in root.folders: Rectangle {
+                        height: 22px;
+                        background: folder.selected ? Palette.selection-background : transparent;
+                        Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            text: folder.path;
+                            overflow: elide;
+                            color: folder.selected ? Palette.selection-foreground : Palette.foreground;
+                        }
+                        TouchArea { enabled: !root.searching; clicked => { root.toggle-folder(i); } }
+                        accessible-role: list-item;
+                        accessible-label: folder.path;
+                        accessible-item-selected: folder.selected;
+                        accessible-action-default => { root.toggle-folder(i); }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: "Search for:"; vertical-alignment: center; }
+                query-edit := LineEdit {
+                    horizontal-stretch: 1;
+                    enabled: !root.searching;
+                    text <=> root.query;
+                    placeholder-text: "text or file name — \"quotes\" for an exact phrase, ; between separate searches";
+                    accepted => { root.search(); }
+                }
+                Button {
+                    text: "Recent";
+                    accessible-label: "Recent searches";
+                    enabled: !root.searching;
+                    clicked => {
+                        root.show-recent();
+                        recent-menu.show({ x: self.absolute-position.x, y: self.absolute-position.y + self.height });
+                    }
+                }
+                Button { text: "Search"; primary: true; enabled: !root.searching; clicked => { root.search(); } }
+                Button { text: "Stop"; enabled: root.searching && !root.stopping; clicked => { root.stop(); } }
+                Button { text: "Export…"; enabled: root.has-results && !root.searching; clicked => { root.export(); } }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                CheckBox { text: "Search inside files"; enabled: !root.searching; checked <=> root.content; }
+                Text { text: "up to"; vertical-alignment: center; opacity: root.content ? 1 : 0.5; }
+                ComboBox {
+                    width: 96px;
+                    enabled: root.content && !root.searching;
+                    model: root.size-limit-names;
+                    current-index <=> root.size-limit;
+                    accessible-label: "Largest file to search inside";
+                }
+                CheckBox { text: "Use index"; enabled: root.content && !root.searching; checked <=> root.use-index; }
+                index-button := Button { text: "Index…"; enabled: !root.searching; clicked => { root.show-index(); index-popup.show(); } }
+                CheckBox { text: "Read online-only files"; enabled: root.content && !root.searching; checked <=> root.read-online; }
+            }
+
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                CheckBox { text: "Case sensitive"; enabled: !root.searching; checked <=> root.case-sensitive; }
+                Text { text: "Match:"; vertical-alignment: center; }
+                ComboBox {
+                    width: 108px;
+                    enabled: !root.searching;
+                    model: root.strictness-names;
+                    current-index <=> root.strictness;
+                    accessible-label: "How precisely words must match";
+                }
+                types-button := Button {
+                    text: "File types: " + root.file-types-label;
+                    enabled: !root.searching;
+                    clicked => { types-popup.show(); }
+                }
+            }
+
+            FocusScope {
+                vertical-stretch: 1;
+                capture-key-pressed(event) => {
+                    if (table.current-row < 0) { return reject; }
+                    if (event.text == Key.Return) { root.open-row(table.current-row); return accept; }
+                    if (event.modifiers.control && (event.text == "c" || event.text == "C")) { root.copy-path(table.current-row); return accept; }
+                    if (event.text == Key.Menu || (event.modifiers.shift && event.text == Key.F10)) {
+                        row-menu.show({ x: 40px, y: 50px });
+                        return accept;
+                    }
+                    reject
+                }
+                // A layout, so that the table fills the space and its minimum height counts.
+                VerticalLayout {
+                    table := StandardTableView {
+                        // Less than the widget's own 200px, which would push the status line out of a short window.
+                        min-height: 100px;
+                        columns: root.columns;
+                        rows: root.rows;
+                        sort-ascending(column) => { root.sort-by(column, true); }
+                        sort-descending(column) => { root.sort-by(column, false); }
+                        current-row-changed(row) => {
+                            preview-box.content-y = 0px;
+                            root.row-selected(row);
+                        }
+                        row-pointer-event(row, event, position) => {
+                            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { root.row-pressed(row); }
+                            if (event.button == PointerEventButton.right) {
+                                if (event.kind == PointerEventKind.down) {
+                                    self.focus();
+                                    self.set-current-row(row);
+                                } else if (event.kind == PointerEventKind.up && self.current-row == row) {
+                                    row-menu.show(position);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Not laid over the table: it would take the right click before the row could be selected.
+                row-menu := ContextMenuArea {
+                    x: 0px; y: 0px; width: 0px; height: 0px;
+                    Menu {
+                        MenuItem { title: "Open"; enabled: table.current-row >= 0; activated => { root.open-row(table.current-row); } }
+                        MenuItem { title: "Show in folder"; enabled: table.current-row >= 0; activated => { root.show-in-folder(table.current-row); } }
+                        MenuItem { title: "Copy path"; enabled: table.current-row >= 0; activated => { root.copy-path(table.current-row); } }
+                    }
+                }
+            }
+
+            preview-box := TextEdit {
+                height: root.height < 600px ? 52px : 112px;
+                read-only: true;
+                wrap: word-wrap;
+                text <=> root.preview;
+                placeholder-text: "Select a result to see its full path and why it matched.";
+                accessible-label: "Why the selected result matched";
+            }
+
+            if root.searching: ProgressIndicator { indeterminate: root.progress < 0; progress: root.progress; }
+            if root.searching: Text { text: root.current-file; overflow: elide; color: Palette.foreground.transparentize(40%); }
+            HorizontalLayout {
+                spacing: 8px;
+                Text { horizontal-stretch: 1; vertical-alignment: center; text: root.status; wrap: word-wrap; accessible-role: text; }
+                if root.has-gaps: Button { text: "Not searched…"; clicked => { root.show-gaps(); } }
+            }
+        }
+    }
+
+    init => { query-edit.focus(); }
+}
+
+// What a finished search could not look at.
+export component GapsWindow inherits Window {
+    title: "Drive Search — Not searched";
+    preferred-width: 900px;
+    preferred-height: 500px;
+    min-width: 600px;
+    default-font-size: 13px;
+
+    in property <string> heading;
+    in property <[TableColumn]> columns;
+    in property <[[StandardListViewItem]]> rows;
+
+    callback show-in-folder(int);
+    callback copy-list();
+    callback header-clicked();
+
+    clipboard := Clipboard { }
+    public function copy-text(text: string) { clipboard.put(text); }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        Text { text: root.heading; wrap: word-wrap; }
+        table := StandardTableView {
+            columns: root.columns;
+            rows: root.rows;
+            // The list stays grouped by reason.
+            sort-ascending => { root.header-clicked(); }
+            sort-descending => { root.header-clicked(); }
+        }
+        // Table cells cut off long paths, so the selected row is shown in full.
+        TextEdit {
+            height: 56px;
+            read-only: true;
+            wrap: word-wrap;
+            text: table.current-row >= 0 ? root.rows[table.current-row][1].text + "\n" + root.rows[table.current-row][2].text : "";
+            placeholder-text: "Select a row to see its full path and details.";
+            accessible-label: "Full path and details of the selected row";
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Button { text: "Copy list"; clicked => { root.copy-list(); } }
+            Button { text: "Show in folder"; enabled: table.current-row >= 0; clicked => { root.show-in-folder(table.current-row); } }
+        }
+    }
+}
+
+component Heading inherits Text { font-weight: 700; font-size: 15px; color: Palette.color-scheme == ColorScheme.dark ? #5ab4e6 : #0073b7; }
+component Body inherits Text { wrap: word-wrap; }
+
+export component HelpWindow inherits Window {
+    title: "Drive Search — Help";
+    preferred-width: 700px;
+    preferred-height: 640px;
+    default-font-size: 13px;
+    in property <string> version;
+
+    ScrollView {
+        VerticalLayout {
+            padding: 20px;
+            spacing: 8px;
+            alignment: start;
+            Heading { text: "1. Choose where to look"; }
+            Body { text: "Press Add folders… and pick one or more folders (hold Ctrl or Shift for several). Everything inside them is searched, apart from system and temporary folders such as AppData. Click folders in the list to select them, then press Remove."; }
+            Body { text: "Your folders, options and ticked file types are remembered when you start a search, and are back the next time you open Drive Search. With several windows open, the last search started is the one remembered."; }
+            Heading { text: "2. Type what to look for"; }
+            Body { text: "• Several words (reprime pump) must all be found in the file's name, its folders or its contents.\n• \"Quotes\" find an exact phrase: \"shut off valve\".\n• A semicolon separates independent searches run in one pass: reprime; valve; \"shut off\". A Query column shows which search each result came from.\n• Part numbers match whatever the separators: 558-2-30196 also finds 558 2 30196, 558_2_30196 and 558230196, in names and inside files."; }
+            Body { text: "Recent lists your last 20 searches. Choosing one puts it in the search box; press Search to run it. Clear recent searches empties the list."; }
+            Heading { text: "3. Options"; }
+            Body { text: "Search inside files also reads text, PDF, Word, Excel and PowerPoint files, including older .doc, .xls and .ppt files. Files larger than the size you choose are matched by name only. The size starts at 20 MB; a larger size reads more files, but takes longer and uses more memory. Scanned PDFs hold pictures, not text, so only their names can be found."; }
+            Body { text: "Use index keeps a copy of the text it reads in your Windows profile, so repeat searches skip unchanged files. Index… shows its size and lets you delete it. If the index cannot be used, the search still runs without it, and the line under the table says why."; }
+            Body { text: "Files that are kept only online, such as in OneDrive, are not opened, because opening them downloads them. They are still found by name, and counted as not read. Text already saved in the index is still searched. Tick Read online-only files to download and read them."; }
+            Body { text: "Match sets how precise a match must be:\n• Exact: whole words only, so G finds \"Issue G\" but not \"meeting\".\n• Strict, Balanced and Relaxed: match anywhere. They also find files named with only the first part of a long part number: at least 90%, 75% or 60% of it."; }
+            Body { text: "File types limits the search to the types you tick. CAD types include numbered versions such as bracket.prt.3."; }
+            Heading { text: "4. Read the results"; }
+            Body { text: "Results appear as they are found and are put in order at the end. A match in the file name counts most, then its contents, then a folder name; recently changed files get a small boost. Double-click a row, or press Enter, to open the file. The line under the table also tells you about files and folders that could not be searched."; }
+            Body { text: "When something could not be searched, press Not searched… beside that line to see each folder and file, and why. In that window, Show in folder takes you to the one you selected and Copy list copies the whole list. Only the first 1,000 of each kind are listed, but all are counted."; }
+            Body { text: "Click a row, or move to it with the arrow keys, to see its full path and why it matched under the table. Right-click a row (or press Shift+F10) to Open it, Show in folder or Copy path. Ctrl+C also copies the path of the selected row."; }
+            Body { text: "When a search has finished, click a column heading to sort by it, and click it again to reverse the order. Click Rank to go back to the first order. Only the best 1,000 results of each search are listed, so sorting by Modified shows the newest of those, not of everything that matched."; }
+            Body { text: "Export… saves the results to Excel (.xlsx) or .csv, in the order shown; the exported Rank column numbers them in that order. An Excel file also lists what was not searched, on a second sheet. New search window (Ctrl+N) runs another search at the same time. The PC is kept awake while a search runs."; }
+            Rectangle { height: 8px; }
+            Text { text: "Version " + root.version; color: Palette.foreground.transparentize(40%); }
+            HorizontalLayout { alignment: start; AboutSlint { width: 180px; height: 90px; } }
+        }
+    }
+}
