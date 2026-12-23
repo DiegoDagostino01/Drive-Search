@@ -1,0 +1,35 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      # The toolchain that is shipped (see .cargo/config.toml).
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnullvm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        id: rust
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          "version=$(rustc --version)" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ steps.rust.outputs.version }}-
+
+      - run: cargo test --locked
